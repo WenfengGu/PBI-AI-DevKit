@@ -4,6 +4,31 @@ All notable changes to the PBI AI DevKit project.
 
 ---
 
+## [1.8.1] - 2026-12-12
+
+### Fixed
+- Read column names and types from the actual SSAS DMV schema, including inferred values, so model info and column listing work on local models.
+- Declare the runtime dependencies used by the server and install them from the same manifest in both setup scripts.
+- Mark tool execution failures with MCP `isError: true` and reject unknown tools with JSON-RPC `-32602`.
+- Return JSON-RPC `-32601` for unsupported `server/discover` probes so clients use the supported `initialize` handshake. Do not advertise an unimplemented discovery protocol.
+- Accept whitespace before stdio JSON and reject non-header garbage without waiting for a header terminator or consuming the next request. Ignore unknown notifications without emitting a response.
+- Keep tool diagnostics on stderr and use stream flushing rather than file `fsync` on the stdout pipe.
+- Fail remote authentication explicitly on non-interactive stdin instead of waiting for a device-code login inside an MCP call. Interactive terminal login remains supported, with prompts on stderr and a 30-second MSAL HTTP timeout.
+
+### Added
+- Tool start/finish timing on stderr, without logging tool arguments.
+- Offline transport/authentication regression tests: `python -m unittest discover -s tests -p test_mcp_transport.py -v`.
+- MCP regression tests now block release builds and run again against the packaged release. Generated MCP files are checked against the sanitized source, and environment-specific test scripts and records are not distributed.
+
+---
+
+## [1.7.5] - 2026-11-21
+
+### Fixed
+- **Live Connection auto-fallback to configured remote**: When a Live Connection PBIX is open but `_read_pbix_connections()` cannot auto-detect the remote server from the PBIX's `Connections` file, the code now falls back to the configured `PBI_XMLA_SERVER`/`PBI_XMLA_DATABASE` environment variables instead of immediately raising an error. This fixes the broken fallback chain where the `live_errors` check at line 626-632 would raise `RuntimeError` before reaching the configured remote fallback at line 634-637. Fixed in both the `if port` branch and the general auto-discovery loop in `_get_connection()`.
+
+---
+
 ## [1.7.4] - 2026-10-13
 
 ### Fixed
@@ -54,7 +79,7 @@ All notable changes to the PBI AI DevKit project.
 - **`_no_bim_error(tool_name, database)`** helper in `server.py`: Returns a friendly error message when BIM schema is unavailable for a remote tool, guiding users to export and place a BIM file.
 
 ### Changed
-- **`_connect_remote()`** now auto-searches for BIM files when `PBI_BIM_PATH` is not set. Uses `_find_bim_file()` to match the database name against `.bim` files in `D:\LVMH_Max\` (configurable via `PBI_BIM_SEARCH_PATH` env var).
+- **`_connect_remote()`** now auto-searches for BIM files when `PBI_BIM_PATH` is not set. Uses `_find_bim_file()` to match the database name against `.bim` files in `D:\PBI-Models\` (configurable via `PBI_BIM_SEARCH_PATH` env var).
 - **Tool handlers** (`get_tables`, `get_measures`, `get_columns`, `search_dax`, `bpa_analyze`, `dependency_analyze`, `get_relationships`): Added graceful error handling for remote-without-BIM case instead of crashing with DMV errors.
 - **`bpa_analyze` and `dependency_analyze`**: Now support remote mode via BIM schema data, not just local DMV queries.
 
@@ -81,7 +106,7 @@ All notable changes to the PBI AI DevKit project.
 - **Report tools unified**: `get_report_structure`, `get_report_measures`, `get_report_field_usage` merged into single `report_analyze` tool with `mode` parameter (structure/measures/field_usage). Total tools: 27 → 25.
 
 ### Fixed
-- **`.mcp.json`** server path corrected from `C:\Users\user\` to `d:\LVMH_Max\`.
+- **`.mcp.json`** server path corrected from `C:\Users\user\` to `d:\PBI-Models\`.
 - **Live connection write errors**: `mode="write"` now gives a clear error message when the PBIX is a live connection (no local database).
 
 ---
@@ -137,12 +162,12 @@ All notable changes to the PBI AI DevKit project.
 - **`row_val()` helper** (`ssas_client.py`): handles REST API `[Key]` bracket-format column names
 - **`execute_dax_scalar()` helper** (`ssas_client.py`): single-value DAX query convenience method
 - **`smoke_test.py`** (`tests/`): 6-test connectivity check (Token, Workspace, Dataset, DAX, Business Query, Freshness) — completes in ~10s
-- **`dq_preselling.py`** (`tests/`): reusable data quality check for Preselling Reporting CN, auto-discovers column names from BIM, supports `--quick` and `--output` modes
+- **`data quality sample`** (`tests/`): reusable data quality check for sample reports, auto-discovers column names from BIM, supports `--quick` and `--output` modes
 - **`VERSION` file**: single source of truth for version number
 
 ### Changed
 - `build_release.py` now reads version from `VERSION` file
-- `build_release.py` includes new test files (`smoke_test.py`, `dq_preselling.py`)
+- `build_release.py` includes new test files (`smoke_test.py`, `data quality sample`)
 - `.gitignore` expanded to exclude Claude IDE artifacts
 - **Git initialized** — full version control with `git tag` for each release
 

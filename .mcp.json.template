@@ -8,7 +8,9 @@
         "PBI_XMLA_SERVER": "<OPTIONAL: powerbi://api.powerbi.cn/v1.0/myorg/MyWorkspace>",
         "PBI_XMLA_DATABASE": "<OPTIONAL: My Semantic Model Name>",
         "PBI_USERNAME": "<OPTIONAL: your.email@company.com>",
-        "PBI_PASSWORD": "<OPTIONAL: your password>"
+        "PBI_PASSWORD": "<OPTIONAL: your password>",
+        "PBI_BIM_PATH": "<OPTIONAL: path/to/model.bim>",
+        "PBI_target_PATH": "<OPTIONAL: path/to/project/root (for BIM auto-discovery)>"
       }
     }
   }

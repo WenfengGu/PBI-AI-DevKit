@@ -1,0 +1,190 @@
+"""Offline MCP regressions. Run: python -m unittest discover -s tests -p test_mcp_transport.py"""
+
+import io
+import json
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+import ssas_client
+
+
+class McpTransportTests(unittest.TestCase):
+    def test_whitespace_json_does_not_consume_next_request(self):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+        data = b" \t" + json.dumps(request).encode() + b"\n"
+        with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(data))):
+            self.assertEqual(server.read_message(), request)
+
+    def test_bad_line_does_not_consume_next_request(self):
+        request = {"jsonrpc": "2.0", "id": 2, "method": "ping"}
+        data = b"not-json\n" + json.dumps(request).encode() + b"\n"
+        with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(data))):
+            self.assertIsNone(server.read_message())
+            self.assertEqual(server.read_message(), request)
+
+    def test_legacy_framing_and_eof_still_work(self):
+        request = {"jsonrpc": "2.0", "id": 3, "method": "ping"}
+        body = json.dumps(request).encode()
+        data = b"\xef\xbb\xbfContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+        with patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(data))):
+            self.assertEqual(server.read_message(), request)
+            self.assertIs(server.read_message(), server.EOF)
+
+    def test_discovery_probe_falls_back_to_legacy_handshake(self):
+        requests = [
+            {"jsonrpc": "2.0", "id": "probe", "method": "server/discover"},
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            server.EOF,
+        ]
+        with patch.object(server, "read_message", side_effect=requests), \
+                patch.object(server, "send_message") as send:
+            server.main()
+        messages = [call.args[0] for call in send.call_args_list]
+        self.assertEqual(messages[0]["error"]["code"], -32601)
+        self.assertEqual(messages[0]["id"], "probe")
+        self.assertEqual(messages[1]["result"]["protocolVersion"], "2024-11-05")
+        self.assertIn("tools", messages[2]["result"])
+        self.assertEqual(len(messages), 3)
+
+    def test_unknown_notifications_have_no_response(self):
+        requests = [
+            {"jsonrpc": "2.0", "method": "notifications/cancelled",
+             "params": {"requestId": 99}},
+            {"jsonrpc": "2.0", "id": 0, "method": "ping"},
+            server.EOF,
+        ]
+        with patch.object(server, "read_message", side_effect=requests), \
+                patch.object(server, "send_message") as send:
+            server.main()
+        send.assert_called_once_with({"jsonrpc": "2.0", "id": 0, "result": {}})
+
+    def test_tool_prints_do_not_corrupt_protocol_output(self):
+        requests = [
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+             "params": {"name": "discover", "arguments": {}}},
+            server.EOF,
+        ]
+        def noisy_tool(name, arguments):
+            print("diagnostic output")
+            return "ok"
+
+        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        errors = io.StringIO()
+        with patch.object(server, "read_message", side_effect=requests), \
+                patch.object(server, "handle_tool_call", side_effect=noisy_tool), \
+                patch.object(sys, "stdout", output), patch.object(sys, "stderr", errors):
+            server.main()
+        output.flush()
+        response = json.loads(output.buffer.getvalue())
+        self.assertEqual(response["result"]["content"][0]["text"], "ok")
+        self.assertNotIn("isError", response["result"])
+        self.assertIn("diagnostic output", errors.getvalue())
+
+    def test_invalid_tool_selection_and_tool_failures_are_distinguished(self):
+        calls = [
+            ("not_a_tool", {}),
+            ("report_analyze", {"mode": "field_usage", "pbix_path": "example.pbix"}),
+            ("report_analyze", {"pbix_path": "missing.pbix"}),
+        ]
+        requests = [
+            {"jsonrpc": "2.0", "id": request_id, "method": "tools/call",
+             "params": {"name": name, "arguments": arguments}}
+            for request_id, (name, arguments) in enumerate(calls, 1)
+        ]
+        with patch.object(server, "read_message", side_effect=[*requests, server.EOF]), \
+                patch.object(server, "send_message") as send, \
+                patch.object(server, "ReportParser", side_effect=FileNotFoundError("missing.pbix")):
+            server.main()
+
+        unknown, invalid, missing = [call.args[0] for call in send.call_args_list]
+        self.assertEqual(unknown["error"]["code"], -32602)
+        self.assertIs(invalid["result"]["isError"], True)
+        self.assertIn("field_name is required", invalid["result"]["content"][0]["text"])
+        self.assertIs(missing["result"]["isError"], True)
+        self.assertIn("missing.pbix", missing["result"]["content"][0]["text"])
+
+
+class ColumnMetadataTests(unittest.TestCase):
+    def test_column_metadata_preserves_names_and_resolves_automatic_types(self):
+        raw = [
+            {"Name": "Legacy", "DataType": "2", "TableID": "1"},
+            {"ExplicitName": "Amount", "InferredName": "SourceAmount",
+             "ExplicitDataType": "8", "InferredDataType": "6", "SourceColumn": "AmountRaw"},
+            {"ExplicitName": "", "InferredName": "Quantity",
+             "ExplicitDataType": "1", "InferredDataType": "6"},
+        ]
+        with patch.object(ssas_client, "execute_dmv", return_value=raw):
+            rows = ssas_client.get_all_columns(Mock())
+
+        self.assertEqual([(row["Name"], row["DataType"]) for row in rows],
+                         [("Legacy", "2"), ("Amount", "8"), ("Quantity", "6")])
+        self.assertEqual(rows[0]["TableID"], "1")
+        self.assertEqual(rows[1]["SourceColumn"], "AmountRaw")
+
+
+class McpAuthenticationTests(unittest.TestCase):
+    def setUp(self):
+        self.app = Mock()
+        self.app.initiate_device_flow.return_value = {
+            "verification_uri": "https://example.invalid/login", "user_code": "TEST",
+        }
+        self.app.acquire_token_by_device_flow.return_value = {"access_token": "test-token"}
+        self.msal = Mock()
+        self.msal.PublicClientApplication.return_value = self.app
+        self.enterContext(patch.dict(sys.modules, {"msal": self.msal}))
+        self.enterContext(patch.dict(ssas_client.os.environ, {
+            "PBI_USERNAME": "", "PBI_PASSWORD": "",
+        }))
+        self.enterContext(patch.object(sys, "stdin", io.StringIO()))
+        self.enterContext(patch.object(ssas_client, "_get_cached_token", return_value=None))
+        self.save = self.enterContext(patch.object(ssas_client, "_save_token"))
+
+    def test_missing_credentials_never_start_device_polling_in_stdio(self):
+        with self.assertRaisesRegex(RuntimeError, "interactive"):
+            ssas_client.acquire_token("powerbi://api.powerbi.cn/")
+        self.app.initiate_device_flow.assert_not_called()
+        self.app.acquire_token_by_device_flow.assert_not_called()
+
+    def test_failed_password_never_falls_back_to_device_polling_in_stdio(self):
+        self.app.acquire_token_by_username_password.return_value = {
+            "error": "interaction_required",
+        }
+        with self.assertRaisesRegex(RuntimeError, "interaction_required"):
+            ssas_client.acquire_token("powerbi://api.powerbi.cn/",
+                                      username="test-user", password="test-password")
+        self.app.initiate_device_flow.assert_not_called()
+        self.app.acquire_token_by_device_flow.assert_not_called()
+
+    def test_successful_password_and_cached_auth_are_preserved(self):
+        self.app.acquire_token_by_username_password.return_value = {"access_token": "test-token"}
+        self.assertEqual(
+            ssas_client.acquire_token("powerbi://api.powerbi.cn/",
+                                      username="test-user", password="test-password"),
+            "test-token",
+        )
+        with patch.object(ssas_client, "_get_cached_token", return_value={"access_token": "cached"}):
+            self.assertEqual(ssas_client.acquire_token("powerbi://api.powerbi.cn/"), "cached")
+        self.app.acquire_token_by_username_password.assert_called_once()
+        self.app.initiate_device_flow.assert_not_called()
+
+    def test_interactive_login_prompts_use_stderr(self):
+        self.app.initiate_device_flow.return_value = {
+            "verification_uri": "https://example.invalid/login", "user_code": "TEST",
+        }
+        self.app.acquire_token_by_device_flow.return_value = {"access_token": "test-token"}
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(sys.stdin, "isatty", return_value=True), \
+                patch.object(sys, "stdout", output), patch.object(sys, "stderr", errors):
+            self.assertEqual(ssas_client.acquire_token("powerbi://api.powerbi.cn/"), "test-token")
+        self.assertEqual(output.getvalue(), "")
+        self.assertIn("TEST", errors.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

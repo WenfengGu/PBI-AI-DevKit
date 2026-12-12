@@ -1,6 +1,6 @@
 # Technical Whitepaper: Power BI + AI Assistant Integration
 
-> PBI AI DevKit — Power BI AI Development Toolkit for Claude Code | October 2026 (v1.7.4)
+> PBI AI DevKit — Power BI AI Development Toolkit for Claude Code | July 2026 (v1.8.0)
 
 ---
 
@@ -8,7 +8,9 @@
 
 This document compares the technical paths for AI assistants (Claude Code, ChatGPT/Copilot) to interact with Power BI data models. It analyzes the architecture, capability boundaries, and applicable scenarios of each approach, and explains the technical decisions behind building our own PBI AI DevKit.
 
-**v1.7.4 additions:** Fixed local mode `execute_dax` column name bracket bug — `[ColumnName]` now auto-stripped to `ColumnName`, matching remote mode behavior.\n**v1.7.3 additions:** `update_power_query` tool — modify Power Query M code directly in PBIX DataMashup (26 tools).\n**v1.7.2 additions:** MCP protocol crash-on-error fix, UTF-8 BOM handling, error recovery, mcp/fastmcp SDK installed.\n**v1.7.1 additions:** BIM auto-discovery, remote mode crash fix (7 tools), graceful error handling.\n**v1.7.0 additions:** Live connection auto-detection & fallback, PBIX path auto-discovery, cloud environment auto-detection, DAX error message optimization, Unicode encoding compatibility.
+**v1.8.0 additions:** Remote connection strategy optimized (skip XMLA, REST+BIM direct), BIM auto-discovery, SSL verification control, token usage optimization (workspace/dataset ID caching, 67% fewer API calls), corporate proxy compatibility.
+
+**v1.7.0 additions:** Live connection auto-detection & fallback, PBIX path auto-discovery, cloud environment auto-detection, DAX error message optimization, Unicode encoding compatibility.
 
 **v1.4.3 additions:** PBIX safe modification, DAX change safety preview, report layout parsing, Live Connection PBIX support, bim-driven remote queries, dual-mode connection strategy.
 
@@ -158,7 +160,7 @@ ChatGPT and GitHub Copilot use Microsoft's official plugins to call Power BI RES
 | DAX Analysis | Regex + bracket depth tracking | Pure Python static analysis, no SSAS connection needed |
 | Dependency Tracking | Graph theory (BFS/DFS) | Forward/reverse/transitive/cycle detection, topological sort |
 | Remote DAX | REST API executeQueries | Works with Power BI service datasets |
-| Remote Metadata | BIM file (auto-discovered) | JSON schema cache when DMV unavailable |
+| Remote Metadata | BIM file | JSON schema cache when DMV unavailable |
 | Connection Strategy | Local-first, remote-fallback | Max capability when PBIX is open, graceful degradation |
 | Authentication | None (local) / MSAL (remote) | No auth for localhost; username/password for cloud |
 | Report Parsing | PBIX ZIP + JSON layout | Pages, visuals, field bindings, slicers, filters |
@@ -171,30 +173,29 @@ ChatGPT and GitHub Copilot use Microsoft's official plugins to call Power BI RES
 |---|------|-----------|:---:|
 | 1 | `discover` | netstat + tasklist | Read |
 | 2 | `get_model_info` | DMV / BIM + REST API | Read |
-| 3 | `get_tables` | DMV / auto-discovered BIM | Read |
-| 4 | `get_measures` | DMV / auto-discovered BIM | Read |
-| 5 | `get_columns` | DMV / auto-discovered BIM | Read |
-| 6 | `search_dax` | DMV / auto-discovered BIM + Python filter | Read |
+| 3 | `get_tables` | DMV / BIM file | Read |
+| 4 | `get_measures` | DMV / BIM file | Read |
+| 5 | `get_columns` | DMV / BIM file | Read |
+| 6 | `search_dax` | DMV / BIM file + Python filter | Read |
 | 7 | `run_dax` | ADOMD.NET / REST API | Read |
 | 8 | `replace_in_measure` | TOM: Measure.Expression | Write |
 | 9 | `get_power_query` | DMV: TMSCHEMA_PARTITIONS.QueryDefinition | Read |
-| 10 | `update_power_query` | PBIX ZIP: DataMashup Formulas/Section1.m | Write |
-| 11 | `audit_power_query` | Same + pattern analysis | Read |
-| 12 | `get_relationships` | DMV / BIM file | Read |
-| 13 | `validate_dax` | DEFINE MEASURE ... EVALUATE | Read |
-| 14 | `export_model_snapshot` | DMV full + JSON serialize | Read |
-| 15 | `create_measure` | TOM: MeasureCollection.Add() | Write |
-| 16 | `delete_measure` | TOM: MeasureCollection.Remove() | Write |
-| 17 | `get_roles` | TOM: Model.Roles | Read |
-| 18 | `create_relationship` | TOM: SingleColumnRelationship | Write |
-| 19 | `create_table` | TOM: TableCollection.Add() + Partition | Write |
-| 20 | `create_column` | TOM: DataColumn + DataType enum | Write |
-| 21 | `batch_operations` | TOM: batch + single SaveChanges | Write |
-| 22 | `get_model_graph` | DMV: tables+columns+relationships topology | Read |
-| 23 | `bpa_analyze` | Python static analysis (18 rules) | Analyze |
-| 24 | `dependency_analyze` | Python graph theory (BFS/DFS + topological) | Read |
-| 25 | `report_analyze` | Unified report analysis: structure/measures/field_usage modes | Read |
-| 26 | `validate_dax_change` | DAX modification preview: comment scope + bracket check | Read |
+| 10 | `audit_power_query` | Same + pattern analysis | Read |
+| 11 | `get_relationships` | DMV / BIM file | Read |
+| 12 | `validate_dax` | DEFINE MEASURE ... EVALUATE | Read |
+| 13 | `export_model_snapshot` | DMV full + JSON serialize | Read |
+| 14 | `create_measure` | TOM: MeasureCollection.Add() | Write |
+| 15 | `delete_measure` | TOM: MeasureCollection.Remove() | Write |
+| 16 | `get_roles` | TOM: Model.Roles | Read |
+| 17 | `create_relationship` | TOM: SingleColumnRelationship | Write |
+| 18 | `create_table` | TOM: TableCollection.Add() + Partition | Write |
+| 19 | `create_column` | TOM: DataColumn + DataType enum | Write |
+| 20 | `batch_operations` | TOM: batch + single SaveChanges | Write |
+| 21 | `get_model_graph` | DMV: tables+columns+relationships topology | Read |
+| 22 | `bpa_analyze` | Python regex static analysis (18 rules) | Read |
+| 23 | `dependency_analyze` | Python graph theory (BFS/DFS + topological) | Read |
+| 24 | `report_analyze` | Unified report analysis: structure/measures/field_usage modes | Read |
+| 25 | `validate_dax_change` | DAX modification preview: comment scope + bracket check | Read |
 
 ---
 
@@ -323,8 +324,7 @@ ssas_client.py
 |   +-- list_datasets() -> GET /groups/{id}/datasets
 |   +-- execute_dax() -> POST /datasets/{id}/executeQueries
 |
-+-- RemotePowerBIWithSchema (BIM-enhanced, auto-discovered)
-    +-- _find_bim_file() -> Keyword matching auto-discovery
++-- RemotePowerBIWithSchema (BIM-enhanced)
     +-- load_schema(bim_path) -> Parse BIM JSON
     +-- get_tables() / get_columns() / get_measures() -> BIM metadata
     +-- search_dax() -> BIM full-text search
@@ -371,7 +371,7 @@ The XMLA endpoint for Power BI China (21Vianet) remains under investigation:
 
 ### 8.1 Design Motivation
 
-REST API does not support metadata queries (DMV/INFO), but BIM files share the same table structure as the remote model. By combining BIM for metadata and REST API for data, we achieve full remote query capability. BIM files are auto-discovered via keyword matching from the database name (v1.7.1), eliminating the need for manual `PBI_BIM_PATH` configuration.
+REST API does not support metadata queries (DMV/INFO), but BIM files share the same table structure as the remote model. By combining BIM for metadata and REST API for data, we achieve full remote query capability.
 
 ### 8.2 Data Flow
 
@@ -419,8 +419,8 @@ _get_connection(mode="auto")
       +-- 1. Local PBIX found? -> Local mode (ADOMD.NET)
       |     +-- All 26 tools available
       +-- 2. No local, remote configured? -> Remote mode
-      |     +-- BIM auto-discovered? -> RemotePowerBIWithSchema
-      |     +-- No BIM? -> RemotePowerBI (DAX only, metadata tools return guidance)
+      |     +-- BIM configured? -> RemotePowerBIWithSchema
+      |     +-- No BIM? -> RemotePowerBI (DAX only)
       +-- 3. Neither -> Error with guidance
 ```
 
@@ -508,7 +508,7 @@ _get_connection(mode="auto")
 |    |       |   +-- Try XMLA (ADOMD.NET + token)         |
 |    |       |   |   +-- Success -> XMLA mode (rare)       |
 |    |       |   |   +-- Fail -> REST API fallback         |
-|    |       |   |       +-- BIM auto-discovered?          |
+|    |       |   |       +-- PBI_BIM_PATH set?            |
 |    |       |   |       |   +-- RemotePowerBIWithSchema  |
 |    |       |   |       +-- No BIM -> RemotePowerBI       |
 |    |       |   +-- Not set -> Error                      |
@@ -543,10 +543,8 @@ _get_connection(mode="auto")
 
 ```
 +------------------------------------------------------+
-|  RemotePowerBIWithSchema (auto-discovered BIM)           |
+|  RemotePowerBIWithSchema                             |
 |                                                      |
-|  _find_bim_file(database_name) -> keyword match       |
-|    v                                                 |
 |  load_schema(bim_path)                               |
 |    v                                                 |
 |  Parse BIM JSON -> Lookup Tables                      |
@@ -604,10 +602,10 @@ This is the `QueryDefinition` column in the SSAS DMV partitions table, containin
 | Total files | 90+ |
 | Code volume | ~550 KB |
 | Tools | 26 |
-| Core modules | 10 (ssas_client, bpa, dependency_tracker, bim_reader, power_query, power_query_ssas, RemotePowerBI, report_parser, dax_safe_modify, pbix_safe) |
+| Core modules | 9 (ssas_client, bpa, dependency_tracker, bim_reader, power_query_ssas, RemotePowerBI, report_parser, dax_safe_modify, pbix_safe) |
 | BPA rules | 18 (extensible) |
 | Skill workflows | 12 |
-| Test suites | 65 |
+| Test suites | 31 |
 | Documentation | 5 documents |
 
 ### Time Investment

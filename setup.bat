@@ -21,17 +21,17 @@ if errorlevel 1 (
 python --version
 echo   OK
 
-REM Step 2: Install pythonnet
+REM Step 2: Install runtime dependencies
 echo.
-echo [2/5] Installing pythonnet...
-pip install pythonnet -q 2>&1
+echo [2/5] Installing runtime dependencies...
+python -m pip install -r "%~dp0requirements.txt" -q
 if errorlevel 1 (
-    pip install pythonnet --user -q 2>&1
+    python -m pip install --user -r "%~dp0requirements.txt" -q
+    if errorlevel 1 exit /b 1
 )
-python -c "import clr; print('OK')" 2>nul
+python -c "import clr, msal, requests, urllib3; print('OK')"
 if errorlevel 1 (
-    echo [ERROR] pythonnet installation failed.
-    echo Please run manually: pip install pythonnet
+    echo [ERROR] Runtime dependency verification failed.
     pause
     exit /b 1
 )

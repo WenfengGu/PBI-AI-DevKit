@@ -6,7 +6,7 @@ Reads and modifies Power BI Desktop dataset models via local SSAS instance.
 Implements MCP JSON-RPC 2.0 protocol over stdio.
 
 Requirements:
-  - pythonnet (pip install pythonnet)
+  - Runtime dependencies (python -m pip install -r requirements.txt)
   - Power BI Desktop running with a PBIX file open
 """
 
@@ -15,6 +15,9 @@ import sys
 import json
 import traceback
 import logging
+import time
+from contextlib import redirect_stdout
+from dataclasses import dataclass
 from pathlib import Path
 
 # Log to stderr to keep stdout clean for MCP protocol
@@ -54,7 +57,7 @@ from report_parser import ReportParser, VISUAL_LABELS, SKIP_TYPES
 from dax_safe_modify import DaxModifier
 
 SERVER_NAME = "powerbi-model"
-SERVER_VERSION = "1.7.4"
+SERVER_VERSION = "1.8.1"
 
 # ──────────────────────────────────────────────────────────────
 #  MCP Protocol
@@ -82,11 +85,11 @@ def read_message() -> dict | EofSignal | None:
         if not first_line:
             return EOF  # True EOF — stdin closed
 
-        first_line = first_line.rstrip(b"\r\n")
+        first_line = first_line.strip()
 
         # Strip UTF-8 BOM if present (some clients write BOM before Content-Length)
         if first_line.startswith(b"\xef\xbb\xbf"):
-            first_line = first_line[3:]
+            first_line = first_line[3:].lstrip()
 
         # Skip empty lines (robustness: handle leading whitespace)
         if not first_line:
@@ -95,6 +98,12 @@ def read_message() -> dict | EofSignal | None:
         # Newline-delimited JSON: first line is the JSON body
         if first_line.startswith(b"{"):
             return json.loads(first_line.decode("utf-8"))
+
+        # A malformed JSON line is not a header block: do not wait for
+        # a blank line and accidentally consume the next MCP request.
+        if not first_line.lower().startswith((b"content-length:", b"content-type:")):
+            log.warning("Expected a JSON object or Content-Length header")
+            return None
 
         # Content-Length framing: parse headers
         content_length = None
@@ -132,11 +141,12 @@ def read_message() -> dict | EofSignal | None:
         return None
 
 def send_message(msg: dict):
-    """Send a JSON-RPC message to stdout using MCP framing."""
+    """Send newline-delimited JSON on the MCP stdio transport."""
     body = json.dumps(msg, ensure_ascii=False)
     body_bytes = body.encode("utf-8")
-    header = f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("utf-8")
-    sys.stdout.buffer.write(header + body_bytes)
+    # Use newline-delimited JSON (matching Claude Code's request format)
+    # for better Windows pipe compatibility
+    sys.stdout.buffer.write(body_bytes + b"\n")
     sys.stdout.buffer.flush()
 
 def send_response(req_id, result):
@@ -260,7 +270,7 @@ TOOLS = [
         "inputSchema": {
             "type": "object",
             "properties": {
-                "pbix_path": {"type": "string", "description": "Full path to the PBIX file (e.g., D:\\LVMH_Max\\target\\MyReport.pbix)"},
+                "pbix_path": {"type": "string", "description": "Full path to the PBIX file (e.g., D:\\PBI-Models\\target\\MyReport.pbix)"},
                 "table_name": {"type": "string", "description": "Table name as it appears in Power Query (e.g., 'Table.RunQuery', 'FactTable')"},
                 "new_code": {"type": "string", "description": "COMPLETE replacement M code for the table (not a diff/partial edit). Use get_power_query to get the current code first."},
             },
@@ -559,6 +569,18 @@ def _get_connection(port: int = None, mode: str = "auto"):
                             inst["remote_database"],
                             bim_path,
                         )
+                # No live connection info found in PBIX — fall back to configured remote
+                if remote_server:
+                    try:
+                        conn.Close()
+                    except Exception:
+                        pass
+                    log.info(
+                        f"Live connection at port {port} — "
+                        f"no auto-detected remote, falling back to configured: "
+                        f"{remote_server}/{remote_db}"
+                    )
+                    return _connect_remote(remote_server, remote_db, bim_path)
                 try:
                     conn.Close()
                 except Exception:
@@ -617,6 +639,13 @@ def _get_connection(port: int = None, mode: str = "auto"):
             # Filter to live connection errors
             live_errors = [e for e in errors if "live connection" in e.lower() or "no local database" in e.lower()]
             if live_errors:
+                # Fall back to configured remote server if available
+                if remote_server:
+                    log.info(
+                        f"All local PBIX instances are live connections. "
+                        f"Falling back to configured remote: {remote_server}/{remote_db}"
+                    )
+                    return _connect_remote(remote_server, remote_db, bim_path)
                 raise RuntimeError(
                     "All local PBIX instances are live connections (no local database).\n"
                     + "\n".join(live_errors)
@@ -677,15 +706,20 @@ def _connect_remote(remote_server: str, remote_db: str, bim_path: str = ""):
         conn = RemotePowerBI(remote_server, remote_db)
         return conn, 0, remote_db, f"Remote (no BIM): {remote_server}", True
 
-def _no_bim_error(tool_name: str, database: str) -> str:
+@dataclass(frozen=True)
+class ToolFailure:
+    text: str
+
+
+def _no_bim_error(tool_name: str, database: str) -> ToolFailure:
     """Return a friendly error when BIM schema is unavailable for a remote tool."""
-    return (
+    return ToolFailure(
         f"⚠️  BIM file not available\n\n"
         f"The '{tool_name}' tool requires schema metadata which is loaded from a BIM file.\n"
         f"Auto-search found no matching .bim file for database '{database}'.\n\n"
         f"To fix this:\n"
         f"  1. Export the BIM file from Power BI Desktop (Model view → File → Export → BIM)\n"
-        f"  2. Place it in D:\\LVMH_Max\\ or a brand subdirectory\n"
+        f"  2. Place it in D:\\PBI-Models\\ or a brand subdirectory\n"
         f"  3. Or set PBI_BIM_PATH to the full path of the BIM file\n\n"
         f"Tools that DON'T require BIM: run_dax, discover\n"
         f"Use run_dax to execute DAX queries directly against the remote dataset."
@@ -717,7 +751,7 @@ def _clean_column_name(name: str) -> str:
 #  Tool Handlers
 # ──────────────────────────────────────────────────────────────
 
-def handle_tool_call(tool_name: str, arguments: dict) -> str:
+def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
     try:
         if tool_name == "discover":
             lines = []
@@ -879,7 +913,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             if is_remote and hasattr(conn, 'get_columns'):
                 cols = conn.get_columns(table)
                 if not cols:
-                    return f"Table '{table}' not found in BIM schema."
+                    return ToolFailure(f"Table '{table}' not found in BIM schema.")
                 lines = [f"Table: {table} (BIM Schema)", f"Columns: {len(cols)}", "=" * 60]
                 for c in cols:
                     dtype = c.get("DataType", "?")
@@ -905,7 +939,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                     break
 
             if table_id is None:
-                return f"Table '{table}' not found."
+                return ToolFailure(f"Table '{table}' not found.")
 
             cols = [c for c in all_cols if c.get("TableID") == table_id]
             if not cols:
@@ -1008,7 +1042,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                     f"Remember to verify the change in Power BI Desktop."
                 )
             else:
-                return f"**Failed** to replace in [{table_name}] {measure_name}. Measure not found or old_text not present in DAX."
+                return ToolFailure(f"**Failed** to replace in [{table_name}] {measure_name}. Measure not found or old_text not present in DAX.")
 
         elif tool_name == "get_power_query":
             table = arguments.get("table", "")
@@ -1018,7 +1052,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             try:
                 pq = get_power_query_m_code(port, table_name=table if table else None)
             except Exception as e:
-                return f"Error reading Power Query: {e}"
+                return ToolFailure(f"Error reading Power Query: {e}")
 
             if not pq:
                 return f"No Power Query M code found" + (f" for table '{table}'" if table else "")
@@ -1039,7 +1073,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             try:
                 pq = get_power_query_m_code(port)
             except Exception as e:
-                return f"Error reading Power Query: {e}"
+                return ToolFailure(f"Error reading Power Query: {e}")
 
             if not pq:
                 return "No Power Query M code found in this model."
@@ -1090,11 +1124,11 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             new_code = arguments.get("new_code", "")
 
             if not pbix_path or not os.path.exists(pbix_path):
-                return f"Error: PBIX file not found: {pbix_path}"
+                return ToolFailure(f"Error: PBIX file not found: {pbix_path}")
             if not table_name:
-                return "Error: table_name is required"
+                return ToolFailure("Error: table_name is required")
             if not new_code or len(new_code.strip()) < 10:
-                return "Error: new_code is required and must be a complete M expression"
+                return ToolFailure("Error: new_code is required and must be a complete M expression")
 
             try:
                 # Read current modules to find the module name for this table
@@ -1107,7 +1141,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                         break
 
                 if not module_name:
-                    return f"Error: Table '{table_name}' not found in any M module in {pbix_path}. Available tables found: {list(modules.keys())}"
+                    return ToolFailure(f"Error: Table '{table_name}' not found in any M module in {pbix_path}. Available tables found: {list(modules.keys())}")
 
                 result_path = update_m_code(pbix_path, new_code, module_name=module_name)
                 return (
@@ -1118,7 +1152,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                     f"Remember to refresh the model in Power BI Desktop to apply changes."
                 )
             except Exception as e:
-                return f"Error updating Power Query M code: {e}"
+                return ToolFailure(f"Error updating Power Query M code: {e}")
 
         elif tool_name == "get_relationships":
             conn, port, db, title, is_remote = _get_connection(arguments.get("port"))
@@ -1173,7 +1207,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                 reader.Close()
                 return f"VALID: {expression}"
             except Exception as e:
-                return f"INVALID: {str(e)[:300]}"
+                return ToolFailure(f"INVALID: {str(e)[:300]}")
             finally:
                 conn.Close()
 
@@ -1231,8 +1265,8 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             conn.Close()
 
             import clr
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
             from Microsoft.AnalysisServices.Tabular import Server, Measure
 
             server = Server()
@@ -1244,7 +1278,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                     if t.Name == table_name:
                         existing = [m for m in t.Measures if m.Name == measure_name]
                         if existing:
-                            return f"Measure [{table_name}] {measure_name} already exists."
+                            return ToolFailure(f"Measure [{table_name}] {measure_name} already exists.")
 
                         m = Measure()
                         m.Name = measure_name
@@ -1257,7 +1291,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                         t.Measures.Add(m)
                         model.SaveChanges()
                         return f"Created: [{table_name}] {measure_name}\n  DAX: {expression}\n  Folder: {display_folder}"
-                return f"Table '{table_name}' not found."
+                return ToolFailure(f"Table '{table_name}' not found.")
             finally:
                 server.Disconnect()
 
@@ -1269,8 +1303,8 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             conn.Close()
 
             import clr
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
             from Microsoft.AnalysisServices.Tabular import Server
 
             server = Server()
@@ -1282,11 +1316,11 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                     if t.Name == table_name:
                         target = [m for m in t.Measures if m.Name == measure_name]
                         if not target:
-                            return f"Measure [{table_name}] {measure_name} not found."
+                            return ToolFailure(f"Measure [{table_name}] {measure_name} not found.")
                         t.Measures.Remove(target[0])
                         model.SaveChanges()
                         return f"Deleted: [{table_name}] {measure_name}"
-                return f"Table '{table_name}' not found."
+                return ToolFailure(f"Table '{table_name}' not found.")
             finally:
                 server.Disconnect()
 
@@ -1295,8 +1329,8 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             conn.Close()
 
             import clr
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
             from Microsoft.AnalysisServices.Tabular import Server
 
             server = Server()
@@ -1331,8 +1365,8 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             conn.Close()
 
             import clr
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
             from Microsoft.AnalysisServices.Tabular import Server, SingleColumnRelationship
 
             server = Server()
@@ -1342,13 +1376,13 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
 
                 ft = next((t for t in model.Tables if t.Name == from_table), None)
                 tt = next((t for t in model.Tables if t.Name == to_table), None)
-                if not ft: return f"Table '{from_table}' not found."
-                if not tt: return f"Table '{to_table}' not found."
+                if not ft: return ToolFailure(f"Table '{from_table}' not found.")
+                if not tt: return ToolFailure(f"Table '{to_table}' not found.")
 
                 fc = next((c for c in ft.Columns if c.Name == from_column), None)
                 tc = next((c for c in tt.Columns if c.Name == to_column), None)
-                if not fc: return f"Column '{from_column}' not found in '{from_table}'."
-                if not tc: return f"Column '{to_column}' not found in '{to_table}'."
+                if not fc: return ToolFailure(f"Column '{from_column}' not found in '{from_table}'.")
+                if not tc: return ToolFailure(f"Column '{to_column}' not found in '{to_table}'.")
 
                 rel = SingleColumnRelationship()
                 rel.Name = f"Rel_{from_table}_{from_column}_to_{to_table}_{to_column}"
@@ -1359,7 +1393,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                 model.SaveChanges()
                 return f"Created relationship: [{from_table}] {from_column} -> [{to_table}] {to_column}"
             except Exception as e:
-                return f"Failed: {str(e)[:300]}"
+                return ToolFailure(f"Failed: {str(e)[:300]}")
             finally:
                 server.Disconnect()
 
@@ -1372,8 +1406,8 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             conn.Close()
 
             import clr
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
             from Microsoft.AnalysisServices.Tabular import Server, Table, Partition, MPartitionSource
 
             server = Server()
@@ -1383,7 +1417,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
 
                 existing = [t for t in model.Tables if t.Name == table_name]
                 if existing:
-                    return f"Table '{table_name}' already exists."
+                    return ToolFailure(f"Table '{table_name}' already exists.")
 
                 tbl = Table()
                 tbl.Name = table_name
@@ -1400,7 +1434,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                 model.SaveChanges()
                 return f"Created table: {table_name} ({len(tbl.Columns)} columns)"
             except Exception as e:
-                return f"Failed: {str(e)[:300]}"
+                return ToolFailure(f"Failed: {str(e)[:300]}")
             finally:
                 server.Disconnect()
 
@@ -1414,8 +1448,8 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             conn.Close()
 
             import clr
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
             from Microsoft.AnalysisServices.Tabular import Server, DataColumn, DataType
 
             type_map = {"String": DataType.String, "Int64": DataType.Int64,
@@ -1429,10 +1463,10 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                 model = server.Databases[0].Model
 
                 tbl = next((t for t in model.Tables if t.Name == table_name), None)
-                if not tbl: return f"Table '{table_name}' not found."
+                if not tbl: return ToolFailure(f"Table '{table_name}' not found.")
 
                 existing = [c for c in tbl.Columns if c.Name == column_name]
-                if existing: return f"Column '{column_name}' already exists in '{table_name}'."
+                if existing: return ToolFailure(f"Column '{column_name}' already exists in '{table_name}'.")
 
                 col = DataColumn()
                 col.Name = column_name
@@ -1442,7 +1476,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                 model.SaveChanges()
                 return f"Created column: [{table_name}] {column_name} ({data_type_str})"
             except Exception as e:
-                return f"Failed: {str(e)[:300]}"
+                return ToolFailure(f"Failed: {str(e)[:300]}")
             finally:
                 server.Disconnect()
 
@@ -1573,8 +1607,8 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             conn.Close()
 
             import clr
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
-            clr.AddReference(str(Path(r"D:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.AnalysisServices.Server.Tabular.dll")))
+            clr.AddReference(str(Path(r"C:\Program Files\Microsoft Power BI Desktop\bin\Microsoft.PowerBI.Tabular.dll")))
             from Microsoft.AnalysisServices.Tabular import Server, Measure
 
             server = Server()
@@ -1681,7 +1715,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
 
             except Exception as e:
                 results.append(f"\nBatch ROLLED BACK: {str(e)[:200]}")
-                return "\n".join(results)
+                return ToolFailure("\n".join(results))
             finally:
                 server.Disconnect()
 
@@ -1694,7 +1728,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                 if instances:
                     pbix_path = instances[0].get("pbix_path", "")
                 if not pbix_path:
-                    return "No PBIX path provided and no local PBIX found."
+                    return ToolFailure("No PBIX path provided and no local PBIX found.")
 
             if mode == "structure":
                 page_filter = arguments.get("page", "")
@@ -1720,12 +1754,12 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             elif mode == "field_usage":
                 field_name = arguments.get("field_name", "")
                 if not field_name:
-                    return "Error: field_name is required for mode=field_usage"
+                    return ToolFailure("Error: field_name is required for mode=field_usage")
                 rp = ReportParser(pbix_path)
                 return rp.format_usage(field_name)
 
             else:
-                return f"Unknown mode: {mode}. Use: structure | measures | field_usage"
+                return ToolFailure(f"Unknown mode: {mode}. Use: structure | measures | field_usage")
 
         elif tool_name == "validate_dax_change":
             expression = arguments.get("expression", "")
@@ -1733,7 +1767,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
             new_text = arguments.get("new_text", "")
 
             if not expression or not old_text:
-                return "Error: expression and old_text are required."
+                return ToolFailure("Error: expression and old_text are required.")
 
             dm = DaxModifier(expression)
             lines = []
@@ -1763,15 +1797,16 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str:
                 lines.append(dm.proposed)
             else:
                 lines.append("  ERROR: '%s' not found in expression." % old_text)
+                return ToolFailure("\n".join(lines))
 
             return "\n".join(lines)
 
         else:
-            return f"Invalid tool: {tool_name}"
+            return ToolFailure(f"Invalid tool: {tool_name}")
 
     except Exception as e:
         log.error(f"Tool error: {traceback.format_exc()}")
-        return f"Error: {e}"
+        return ToolFailure(f"Error: {e}")
 
 # ──────────────────────────────────────────────────────────────
 #  Main Loop
@@ -1792,7 +1827,6 @@ def main():
                 log.error(f"Too many consecutive parse errors ({consecutive_errors}), shutting down")
                 break
             # Brief pause to avoid tight loop on persistent errors
-            import time
             time.sleep(0.05)
             continue
         consecutive_errors = 0  # Reset on successful parse
@@ -1813,13 +1847,38 @@ def main():
                 send_response(req_id, {"tools": TOOLS})
             elif method == "tools/call":
                 params = request.get("params", {})
+                if not isinstance(params, dict):
+                    log.warning("Invalid tools/call params (id=%s)", req_id)
+                    send_error(req_id, -32602, "Expected tool parameters as an object")
+                    continue
                 tool_name = params.get("name", "")
                 arguments = params.get("arguments", {})
-                result_text = handle_tool_call(tool_name, arguments)
-                send_response(req_id, {"content": [{"type": "text", "text": result_text}]})
+                if not isinstance(tool_name, str) or not any(tool["name"] == tool_name for tool in TOOLS):
+                    log.warning("Unknown tools/call name (id=%s)", req_id)
+                    send_error(req_id, -32602, "Unknown tool")
+                    continue
+                if not isinstance(arguments, dict):
+                    log.warning("Invalid tools/call arguments (id=%s)", req_id)
+                    send_error(req_id, -32602, "Expected tool arguments as an object")
+                    continue
+                started = time.monotonic()
+                log.info("Tool started: %s (id=%s)", tool_name, req_id)
+                try:
+                    with redirect_stdout(sys.stderr):
+                        result = handle_tool_call(tool_name, arguments)
+                finally:
+                    log.info("Tool finished: %s (id=%s, %.2fs)",
+                             tool_name, req_id, time.monotonic() - started)
+                if isinstance(result, ToolFailure):
+                    log.warning("Tool failed: %s (id=%s)", tool_name, req_id)
+                    send_response(req_id, {"content": [{"type": "text", "text": result.text}], "isError": True})
+                else:
+                    send_response(req_id, {"content": [{"type": "text", "text": result}]})
             elif method == "ping":
                 send_response(req_id, {})
-            else:
+            elif req_id is not None:
+                # Unsupported discovery probes must negotiate the legacy
+                # initialize handshake, not receive a fabricated success.
                 send_error(req_id, -32601, f"Method not found: {method}")
         except Exception as e:
             log.error(f"Error: {traceback.format_exc()}")

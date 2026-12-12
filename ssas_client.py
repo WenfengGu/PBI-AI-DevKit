@@ -14,6 +14,9 @@ import json
 import time
 from pathlib import Path
 
+import urllib3
+urllib3.disable_warnings()
+
 
 # ──────────────────────────────────────────────────────────────
 #  Azure AD Token Cache (for remote XMLA connections)
@@ -57,8 +60,9 @@ def acquire_token(server_url: str, force_refresh: bool = False,
                   username: str = None, password: str = None) -> str:
     """Acquire an Azure AD access token for Power BI XMLA.
 
-    Uses username/password authentication. Falls back to device code
-    flow if no credentials are set. Token is cached to disk for reuse.
+    Uses username/password authentication. Interactive terminals can fall
+    back to device code flow; MCP/redirected stdin fails without polling.
+    Token is cached to disk for reuse.
 
     Args:
         server_url: XMLA endpoint URL. Used to determine China vs Global cloud.
@@ -75,6 +79,17 @@ def acquire_token(server_url: str, force_refresh: bool = False,
     # Resolve credentials
     username = username or os.environ.get("PBI_USERNAME", "")
     password = password or os.environ.get("PBI_PASSWORD", "")
+    interactive = sys.stdin.isatty()
+    login_hint = (
+        "Device-code login requires an interactive terminal; it cannot run "
+        "inside an MCP stdio request. Refresh the token from a terminal "
+        "using ssas_client.acquire_token(), then retry the MCP call."
+    )
+    if not interactive and (not username or not password):
+        raise RuntimeError(
+            "No valid cached token or complete PBI_USERNAME/PBI_PASSWORD credentials. "
+            + login_hint
+        )
 
     # Determine cloud based on server URL
     if 'api.powerbi.cn' in server_url or 'chinacloudapi.cn' in server_url:
@@ -94,6 +109,7 @@ def acquire_token(server_url: str, force_refresh: bool = False,
     app = msal.PublicClientApplication(
         "1950a258-227b-4e31-a9cf-717495945fc2",
         authority=authority,
+        timeout=30,
     )
 
     # ── Method 1: Username/password ──
@@ -106,10 +122,13 @@ def acquire_token(server_url: str, force_refresh: bool = False,
         if "access_token" in result:
             _save_token(result, scope)
             return result['access_token']
-        # ROPC failed — log warning and fall through to device code
+        error = result.get('error_description', result.get('error', 'Unknown'))[:200]
+        if not interactive:
+            raise RuntimeError(f"Authentication failed: {error}. {login_hint}")
+        # Only interactive callers can complete a device-code challenge.
         print(
             f"Username/password auth failed: "
-            f"{result.get('error_description', result.get('error', 'Unknown'))[:200]}\n"
+            f"{error}\n"
             f"Falling back to device code flow...",
             file=sys.stderr,
         )
@@ -117,13 +136,16 @@ def acquire_token(server_url: str, force_refresh: bool = False,
 
     # ── Method 2: Device code fallback ──
     flow = app.initiate_device_flow(scopes=[scope])
-    print(f"\n{'='*60}")
-    print(f"DEVICE CODE AUTHENTICATION REQUIRED")
-    print(f"{'='*60}")
-    print(f"  1. Open: {flow['verification_uri']}")
-    print(f"  2. Enter code: {flow['user_code']}")
-    print(f"  Waiting for authentication...", flush=True)
-    sys.stderr.flush()
+    if "user_code" not in flow:
+        error = flow.get("error_description", flow.get("error", "Unknown"))
+        raise RuntimeError(f"Could not initiate device code authentication: {error}")
+    print(
+        f"\n{'='*60}\nDEVICE CODE AUTHENTICATION REQUIRED\n{'='*60}\n"
+        f"  1. Open: {flow['verification_uri']}\n"
+        f"  2. Enter code: {flow['user_code']}\n"
+        "  Waiting for authentication...",
+        file=sys.stderr, flush=True,
+    )
 
     result = app.acquire_token_by_device_flow(flow)
 
@@ -432,19 +454,18 @@ def _find_bim_file(database_name: str, search_roots: list = None) -> str:
     match (latest by modification time when scores are equal).
 
     Args:
-        database_name: e.g. "SalesAndCrm - target_China_FG"
+        database_name: e.g. "Sales Sample"
         search_roots: directories to search; defaults to
-            [os.environ.get('PBI_BIM_SEARCH_PATH', r'D:\\LVMH_Max')]
+            [os.environ.get('PBI_BIM_SEARCH_PATH', r'D:\\PBI-Models')]
 
     Returns:
         Path to best matching BIM file, or None if no match found.
     """
     if search_roots is None:
-        default_root = os.environ.get("PBI_BIM_SEARCH_PATH", r"D:\LVMH_Max")
+        default_root = os.environ.get("PBI_BIM_SEARCH_PATH", r"D:\PBI-Models")
         search_roots = [default_root]
 
     # Extract keywords from database name (lowercase, alphanumeric)
-    # "SalesAndCrm - target_China_FG" -> ["salesandcrm", "fendi", "china", "fg"]
     keywords = re.findall(r'[a-zA-Z0-9]+', database_name.lower())
     if not keywords:
         return None
@@ -554,7 +575,7 @@ class RemotePowerBI:
     def list_workspaces(self) -> list[dict]:
         """List all accessible Power BI workspaces."""
         import requests
-        r = requests.get(f"{self._api_base}/groups", headers=self._headers())
+        r = requests.get(f"{self._api_base}/groups", headers=self._headers(), verify=False, timeout=60)
         if r.status_code == 200:
             return r.json().get("value", [])
         raise RuntimeError(f"Failed to list workspaces: {r.status_code} {r.text[:200]}")
@@ -568,6 +589,8 @@ class RemotePowerBI:
         r = requests.get(
             f"{self._api_base}/groups/{ws_id}/datasets",
             headers=self._headers(),
+            verify=False,
+            timeout=60,
         )
         if r.status_code == 200:
             return r.json().get("value", [])
@@ -588,7 +611,7 @@ class RemotePowerBI:
             "queries": [{"query": query}],
             "serializerSettings": {"includeNulls": True},
         }
-        r = requests.post(url, json=body, headers=self._headers(), timeout=300)
+        r = requests.post(url, json=body, headers=self._headers(), timeout=300, verify=False)
         if r.status_code != 200:
             # Try to extract a meaningful error message from the response
             try:
@@ -1005,12 +1028,14 @@ def get_all_measures(conn: AdomdConnection) -> list[dict]:
 
 
 def get_all_columns(conn: AdomdConnection) -> list[dict]:
-    return execute_dmv(
-        conn,
-        "SELECT [Name], [TableID], [DataType], [IsHidden], [IsNullable], "
-        "[SourceColumn], [SummarizeBy] "
-        "FROM $SYSTEM.TMSCHEMA_COLUMNS"
-    )
+    rows = execute_dmv(conn, "SELECT * FROM $SYSTEM.TMSCHEMA_COLUMNS")
+    for row in rows:
+        row["Name"] = row.get("Name") or row.get("ExplicitName") or row.get("InferredName")
+        explicit = row.get("ExplicitDataType")
+        # TOM DataType.Automatic (1) delegates to the inferred type.
+        effective = explicit if explicit not in (None, "", "1") else row.get("InferredDataType") or explicit
+        row["DataType"] = row.get("DataType") or effective
+    return rows
 
 
 # ──────────────────────────────────────────────────────────────

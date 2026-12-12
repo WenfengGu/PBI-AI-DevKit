@@ -33,7 +33,6 @@ As of July 2026, there are three main paths for AI assistants to interact with P
 | Execute DAX queries | Yes | Yes | Yes |
 | Full-text DAX search | Not mentioned | Partial | **Full-text** |
 | Power Query audit | Not mentioned | No | **Yes** |
-| Power Query modify | Not mentioned | No | **Yes (v1.7.3)** |
 | Relationship management | Yes | No | **Yes** |
 | Security roles | Yes | No | **Yes** |
 | Transactional batch | Yes | No | **Yes** |
@@ -73,13 +72,37 @@ Send the following to Claude Code:
 > https://github.com/WenfengGu/PBI-AI-DevKit
 >
 > 1. Download and extract to `%USERPROFILE%\PBI-AI-DevKit`
-> 2. Run `pip install pythonnet msal`
+> 2. From the installed DevKit directory, run `python -m pip install -r requirements.txt`
 > 3. Auto-detect Power BI Desktop installation path
 > 4. Generate `.mcp.json` configuration
 > 5. Install Power BI Skill to `~/.claude/skills/`
 > 6. Run `test_connection.py` to verify
 
 Open a PBIX file in Power BI Desktop and you're ready to go.
+
+### Updating an existing device
+
+1. Download the ZIP for the intended version from [GitHub Releases](https://github.com/WenfengGu/PBI-AI-DevKit/releases) and extract it to a new folder. Keep your old installation and MCP configuration as a backup.
+2. In the new folder, install dependencies with `python -m pip install -r requirements.txt`, using the same Python executable configured for MCP.
+3. Update only the `server.py` path in the active MCP configuration and keep its existing `env` settings. Restart Claude Code and confirm the expected version in the MCP startup log.
+
+Do not run `deploy.ps1` over an existing installation: it replaces the install directory.
+
+### Troubleshooting Claude Code MCP hangs
+
+- Check the `command` and `args` in the active `.mcp.json`. A workspace copy and the installed copy under `%USERPROFILE%\PBI-AI-DevKit` may differ; patch the copy actually launched.
+- After updating the installed server, reconnect both DevKit MCP entries or reload the VS Code window. Existing Python processes retain the previous code.
+- This server implements the `2024-11-05` initialize handshake. An unsupported `server/discover` probe returns `-32601` so newer clients can fall back; it must not return an initialize result as discovery success.
+- All stdout is reserved for newline-delimited JSON. Tool start/finish messages and authentication diagnostics go to stderr. A start message without a finish message identifies an in-progress tool rather than an initialization failure.
+- MCP calls cannot wait for interactive device-code login. If credentials fail or the cached token expires, the tool returns an authentication error. To refresh it, open an interactive terminal in the installed DevKit directory and run:
+
+  ```powershell
+  python -c "from ssas_client import acquire_token; acquire_token('powerbi://api.powerbi.cn/', force_refresh=True)"
+  ```
+
+  Use the server URL configured for your cloud (global Power BI uses `powerbi://api.powerbi.com/`). Complete the displayed login and retry the tool. The command does not print the token.
+- Run offline regressions with `python -m unittest discover -s tests -p test_mcp_transport.py -v`. These tests require the normal DevKit dependencies and Power BI Desktop assemblies, but do not query or modify a model.
+- In the maintainer checkout, `python build_release.py` runs the pre-release checks and MCP regressions before packaging, then reruns them against `release/`. Any failure stops the build.
 
 ### Architecture
 
@@ -97,7 +120,7 @@ MCP Server (26 tools)
   -------------------------------------------
 Connection Layer (Local-first, Remote-fallback)
   Local:  ADOMD.NET + TOM -> msmdsrv.exe
-  Remote: BIM Schema + REST API -> Power BI Cloud
+  Remote: BIM Schema + REST API -> Power BI Cloud (no XMLA)
 ```
 
 ---
@@ -110,14 +133,17 @@ The server uses a **local-first, remote-fallback** strategy:
 |------|---------|:---:|:---:|----------|
 | **Local** | PBIX open in Power BI Desktop (import model) | Full | Full | DMV (real-time) |
 | **Live Connection** | PBIX open (live connection / thin report) | — | — | Auto-fallback to remote |
-| **Remote** | No local PBIX + `PBI_XMLA_SERVER` configured | DAX queries | N/A | BIM auto-discovered |
-| **Remote+BIM** | Remote + BIM file found (auto or manual) | DAX queries | N/A | BIM file (auto-discovered) |
+| **Remote (REST+BIM)** | No local PBIX + `PBI_XMLA_SERVER` configured | DAX queries | N/A | BIM file |
 
-### BIM Auto-Discovery (v1.7.1)
+### Remote Connection Strategy (v1.8.0)
 
-When operating in remote mode, the server automatically searches for a matching `.bim` file by extracting keywords from the database name (e.g. `"SalesAndCrm - target_China_FG"` → `salesandcrm`, `fendi`, `china`, `fg`). It scans `D:\LVMH_Max\` recursively, scores each `.bim` file by keyword match count, and picks the latest match. This means you no longer need to set `PBI_BIM_PATH` manually — place the BIM file anywhere in the project directory structure and it will be found.
+Remote connections now **skip XMLA entirely** and go directly to **REST API + BIM Schema**:
 
-To customize the search path, set `PBI_BIM_SEARCH_PATH` (e.g. `D:\MyBIMFiles`).
+- XMLA endpoint authentication is unreliable on China cloud (Power BI Premium/Fabric required)
+- REST API (`executeQueries`) is universally available and works reliably
+- BIM file provides schema metadata (tables, columns, measures, DAX expressions)
+- **BIM auto-discovery**: set `PBI_target_PATH` or `PBI_BIM_PATH` env var; the server finds the latest matching BIM
+- **Token + ID caching**: workspace/dataset IDs cached alongside token → warm cache connections ~0.05s, only 1 API call per query
 
 ### Live Connection Auto-Fallback (v1.7.0)
 
@@ -140,12 +166,14 @@ Add to your `.mcp.json`:
     "PBI_XMLA_DATABASE": "My Semantic Model Name",
     "PBI_USERNAME": "your.email@company.com",
     "PBI_PASSWORD": "your-password",
-    "PBI_BIM_PATH": "path/to/model.bim"
+    "PBI_BIM_PATH": "path/to/model.bim",
+    "PBI_target_PATH": "path/to/project/root"
   }
 }
 ```
 
-> **Note:** `PBI_BIM_PATH` is optional — BIM files are auto-discovered from the project directory. Only set it if you want to override the auto-detected path. To customize the search directory, use `PBI_BIM_SEARCH_PATH`.
+- `PBI_BIM_PATH`: exact BIM file path (highest priority)
+- `PBI_target_PATH`: project root for BIM auto-discovery; searches PROD > DEV folders
 
 ---
 
@@ -249,12 +277,6 @@ Combine BIM schema knowledge with live data:
 ### Q: "pythonnet not found"
 **A:** Re-run `setup.bat` or manually: `pip install pythonnet`
 
-### Q: "MCP server unavailable" / Unable to connect
-**A:** This was a known bug fixed in v1.7.2 and further hardened in v1.7.3. The server previously exited on any parse error (framing mismatch, BOM, pipe timing). If you still encounter this:
-1. Verify `mcp` and `fastmcp` are installed: `pip install mcp fastmcp`
-2. Run the verification script: `python .claude/mcp_verify_fix.py`
-3. Check `.claude/mcp.json` for correct server configuration
-
 ---
 
 ## Recent Updates
@@ -263,10 +285,8 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Version | Date | Highlights |
 |---------|------|------------|
-| **1.7.4** | 2026-10-13 | Fixed local mode `execute_dax` column name bracket bug (`[Col]`→`Col`) |
-| **1.7.3** | 2026-10-13 | New `update_power_query` tool: modify M code directly in PBIX DataMashup (26 tools) |
-| **1.7.2** | 2026-09-16 | MCP crash-on-error fix, UTF-8 BOM handling, error recovery, mcp/fastmcp SDK installed |
-| **1.7.1** | 2026-08-11 | BIM auto-discovery, remote mode crash fix (7 tools), graceful error handling |
+| **1.8.1** | 2026-12-12 | MCP reliability, DMV column metadata compatibility, accurate tool errors and complete runtime dependencies |
+| **1.8.0** | 2026-07-26 | Remote strategy optimized: skip XMLA, REST+BIM direct, BIM auto-discovery, SSL fix |
 | **1.7.0** | 2026-07-23 | Live connection auto-detection & fallback, discover PBIX path, cloud detection, DAX error parsing |
 | **1.4.3** | 2026-07-14 | PBIX safe modification (`pbix_safe.py`), anti-corruption |
 | **1.4.2** | 2026-07-13 | DAX change safety preview (`validate_dax_change`) |
@@ -279,12 +299,12 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Item | Detail |
 |------|--------|
-| Version | 1.7.4 (2026-10) |
+| Version | 1.8.1 (2026-12-12) |
 | License | MIT |
 | Python | 3.11+ |
-| Dependencies | pythonnet, msal, Power BI Desktop |
+| Dependencies | `requirements.txt` (pythonnet, msal, requests, urllib3) and Power BI Desktop |
 | Security | Local: fully offline / Remote: MSAL encrypted auth |
-| Test Suites | 65 |
+| Test Suites | 42 |
 
 ---
 
@@ -297,7 +317,7 @@ PBI-AI-DevKit/
 +-- bpa.py                   DAX Best Practice Analyzer (18 rules)
 +-- dependency_tracker.py    Measure dependency tracker
 +-- bim_reader.py            BIM file reader/writer
-+-- power_query.py           Power Query M code reader/writer
++-- power_query.py           Power Query extraction module
 +-- power_query_ssas.py      Power Query SSAS reader
 +-- report_parser.py         PBIX report layout parser
 +-- dax_safe_modify.py       DAX modification safety utility
@@ -315,6 +335,6 @@ PBI-AI-DevKit/
 +-- docs/
 |   +-- technical-whitepaper.md
 |   +-- ...
-+-- tests/                   Phase 1-14 (65 test suites)
++-- tests/                   31 test suites
 +-- README.md
 ```

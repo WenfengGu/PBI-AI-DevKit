@@ -48,15 +48,22 @@ if ($innerDir) {
 Remove-Item -Recurse -Force $extractPath -ErrorAction SilentlyContinue
 Write-Host "  OK - Extracted to $InstallDir" -ForegroundColor Green
 
-# Step 3: Install Python dependency
-Write-Host "[3/5] Installing pythonnet..." -ForegroundColor Yellow
-try {
-    pip install pythonnet -q 2>&1 | Out-Null
-    python -c "import clr; print('OK')"
-    Write-Host "  OK - pythonnet installed" -ForegroundColor Green
-} catch {
+# Step 3: Install runtime dependencies
+Write-Host "[3/5] Installing runtime dependencies..." -ForegroundColor Yellow
+$requirements = Join-Path $InstallDir "requirements.txt"
+python -m pip install -r $requirements -q
+if ($LASTEXITCODE -ne 0) {
     Write-Host "  WARNING: pip install failed, trying --user..." -ForegroundColor Yellow
-    pip install pythonnet --user -q 2>&1 | Out-Null
+    python -m pip install --user -r $requirements -q
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "  ERROR: Runtime dependency installation failed." -ForegroundColor Red
+        exit 1
+    }
+}
+python -c "import clr, msal, requests, urllib3; print('OK')"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "  ERROR: Runtime dependency verification failed." -ForegroundColor Red
+    exit 1
 }
 
 # Step 4: Auto-detect Power BI and verify
