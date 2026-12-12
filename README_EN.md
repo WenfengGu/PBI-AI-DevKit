@@ -101,15 +101,22 @@ Remote connections now **skip XMLA entirely** and go directly to **REST API + BI
 - BIM file provides schema metadata (tables, columns, measures, DAX expressions)
 - **BIM auto-discovery**: set `PBI_target_PATH` or `PBI_BIM_PATH` env var; the server finds the latest matching BIM
 
-### Live Connection Auto-Fallback (v1.7.0)
+### Live Connection Auto-Fallback
 
-When you open a PBIX that is a live connection (thin report) to a published dataset, the MCP server automatically:
+Introduced in v1.7.0; the behavior below describes v1.8.1.
 
-1. Detects the live connection by checking the PBIX's `Connections` file
-2. Extracts the remote server URL and database name
-3. Falls back to remote mode transparently — no manual configuration needed
+In `auto` mode, when a thin-report PBIX has no local model database:
 
-This means you can query live connection reports without setting `PBI_XMLA_SERVER` and `PBI_XMLA_DATABASE` env vars.
+1. The server uses the remote server URL and database name discovered from the PBIX's `Connections` file, when available.
+2. If the remote endpoint cannot be detected, it falls back to the configured `PBI_XMLA_SERVER` and `PBI_XMLA_DATABASE`.
+3. If neither is available, it returns an explicit error asking you to configure the remote connection.
+
+**Requirements and limitations:**
+
+- Automatic endpoint detection removes the need to configure the endpoint manually, not the need for authentication or dataset permissions.
+- Remote queries use REST API; schema tools additionally require a matching BIM file, supplied through `PBI_BIM_PATH` or found by BIM auto-discovery.
+- If authentication requires interactive login, an MCP call returns an authentication error rather than waiting for device-code input. Complete login in an interactive terminal and retry.
+- Local-only and write operations do not fall back to remote mode. Model writes require a local import-model PBIX, not a thin report.
 
 ### Remote Connection Configuration
 
