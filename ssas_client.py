@@ -508,7 +508,7 @@ class RemotePowerBI:
     published datasets. Supports workspace/dataset discovery.
     """
 
-    def __init__(self, server: str = "", database: str = ""):
+    def __init__(self, server: str = "", database: str = "", *, exact_target: bool = False):
         self.server = server  # powerbi:// URL
         self.database = database  # Dataset name
         self._token = None
@@ -520,6 +520,7 @@ class RemotePowerBI:
         self._ws_id = None
         self._ds_id = None
         self._resolved = False
+        self._exact_target = exact_target
 
     @property
     def token(self) -> str:
@@ -543,14 +544,18 @@ class RemotePowerBI:
 
     def _resolve_from_url(self):
         """Find workspace and dataset IDs from the powerbi:// URL."""
-        # Extract workspace name from URL
-        import urllib.parse
-        ws_name = ""
-        if "myorg/" in self.server:
-            ws_name = self.server.split("myorg/")[-1].strip("/")
-            ws_name = urllib.parse.unquote(ws_name)
+        if self._exact_target:
+            workspace_id, models = self.list_models_in_exact_workspace()
+            datasets = [
+                ds for ds in models if self.database in (ds["name"], ds["id"])
+            ]
+            if len(datasets) != 1:
+                raise RuntimeError(f"Expected one exact model match for '{self.database}', found {len(datasets)}.")
+            self._ws_id, self._ds_id = workspace_id, datasets[0]["id"]
+            self.database = datasets[0]["name"]
+            return
 
-        # Find workspace
+        ws_name = self._workspace_selector()
         groups = self.list_workspaces()
         for g in groups:
             if g["name"] == ws_name or g["id"] == ws_name:
@@ -558,19 +563,32 @@ class RemotePowerBI:
                 break
 
         if not self._ws_id:
-            # Try fuzzy match
             for g in groups:
                 if ws_name.lower() in g["name"].lower():
                     self._ws_id = g["id"]
                     break
 
         if self._ws_id:
-            # Find dataset
-            datasets = self.list_datasets(self._ws_id)
-            for ds in datasets:
+            for ds in self.list_datasets(self._ws_id):
                 if ds["name"] == self.database:
                     self._ds_id = ds["id"]
                     break
+
+    def _workspace_selector(self) -> str:
+        import urllib.parse
+        if "myorg/" in self.server:
+            return urllib.parse.unquote(self.server.split("myorg/")[-1].strip("/"))
+        return ""
+
+    def list_models_in_exact_workspace(self) -> tuple[str, list[dict]]:
+        ws_name = self._workspace_selector()
+        if not ws_name:
+            raise RuntimeError("The configured server URL must identify a workspace.")
+        matches = [g for g in self.list_workspaces() if ws_name in (g["name"], g["id"])]
+        if len(matches) != 1:
+            raise RuntimeError(f"Expected one exact workspace match for '{ws_name}', found {len(matches)}.")
+        workspace_id = matches[0]["id"]
+        return workspace_id, self.list_datasets(workspace_id)
 
     def list_workspaces(self) -> list[dict]:
         """List all accessible Power BI workspaces."""
@@ -693,8 +711,8 @@ class RemotePowerBIWithSchema(RemotePowerBI):
     REST API provides the data.
     """
 
-    def __init__(self, server: str = "", database: str = "", bim_path: str = ""):
-        super().__init__(server, database)
+    def __init__(self, server: str = "", database: str = "", bim_path: str = "", *, exact_target: bool = False):
+        super().__init__(server, database, exact_target=exact_target)
         self._bim_path = bim_path
         self._bim_data = None
         self._tables = {}       # name -> {columns, measures, isHidden}

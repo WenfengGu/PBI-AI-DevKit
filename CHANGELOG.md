@@ -4,6 +4,14 @@ All notable changes to the PBI AI DevKit project.
 
 ---
 
+## [1.8.3] - 2026-12-13
+
+### Added
+- Add separate read-only FENDI PROD and DEV profiles; DEV can discover models in its configured workspace and requires an exact model name or ID for each query.
+- Add exact workspace/model matching and prevent local fallback, cross-workspace matching, and DEV default-model selection.
+- Add `launch_fendi_mcp.py` for launching profile-specific MCP processes from a local MCP config.
+- Add offline regression tests for profile isolation, model selection, and fixed-model behavior.
+
 ## [1.8.2] - 2026-12-12
 
 ### Fixed

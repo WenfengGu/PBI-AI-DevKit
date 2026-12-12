@@ -3,6 +3,7 @@
 import io
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -10,6 +11,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import server
 import ssas_client
+import launch_fendi_mcp
 
 
 class McpTransportTests(unittest.TestCase):
@@ -271,6 +273,132 @@ class RemoteSchemaToolTests(unittest.TestCase):
 
         self.assertIn("[KPI_Curr_CN] % Appointment Rate", result)
         self.assertNotIn("[?] % Appointment Rate", result)
+
+
+class RemoteOnlyProfileTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(server.os.environ, {
+            "PBI_REMOTE_ONLY": "1",
+            "PBI_XMLA_SERVER": "powerbi://api.powerbi.cn/v1.0/myorg/Sales%20DEV",
+            "PBI_XMLA_DATABASE": "Sales Model",
+            "PBI_BIM_PATH": "",
+        }))
+
+    def test_explicit_port_and_writes_never_reach_local_connection(self):
+        with patch.object(server, "discover_pbi_instances") as discover, \
+                patch.object(server, "connect_to_instance") as connect:
+            for name, args in (
+                ("run_dax", {"port": 60000, "query": 'EVALUATE ROW("x", 1)'}),
+                ("update_power_query", {}),
+            ):
+                self.assertIsInstance(server.handle_tool_call(name, args), server.ToolFailure)
+            discover.assert_not_called()
+            connect.assert_not_called()
+        self.assertNotIn("update_power_query", {tool["name"] for tool in server._available_tools()})
+
+    def test_exact_target_does_not_fall_back_to_similar_workspace(self):
+        with patch.object(ssas_client.RemotePowerBI, "list_workspaces", return_value=[
+            {"id": "test-prod", "name": "Sales DEV Backup"},
+        ]), patch.object(ssas_client.RemotePowerBI, "list_datasets") as datasets, \
+                patch.object(server, "discover_pbi_instances") as discover:
+            with self.assertRaisesRegex(RuntimeError, "exact workspace match"):
+                server._get_connection()
+            datasets.assert_not_called()
+            discover.assert_not_called()
+
+    def test_duplicate_models_are_not_selected(self):
+        with patch.object(ssas_client.RemotePowerBI, "list_workspaces", return_value=[
+            {"id": "test-dev", "name": "Sales DEV"},
+        ]), patch.object(ssas_client.RemotePowerBI, "list_datasets", return_value=[
+            {"id": "test-ds1", "name": "Sales Model"},
+            {"id": "test-ds2", "name": "Sales Model"},
+        ]) as datasets:
+            with self.assertRaisesRegex(RuntimeError, "exact model match"):
+                server._get_connection()
+            datasets.assert_called_once_with("test-dev")
+
+    def test_workspace_profile_requires_model_and_never_uses_default_or_bim(self):
+        with patch.dict(server.os.environ, {
+            "PBI_SELECT_MODEL": "1", "PBI_BIM_PATH": "other-model.bim",
+        }), patch.object(server, "RemotePowerBIWithSchema") as schema, \
+                patch.object(ssas_client.RemotePowerBI, "list_workspaces", return_value=[
+                    {"id": "test-dev", "name": "Sales DEV"}, {"id": "test-prod", "name": "Sales PROD"},
+                ]), patch.object(ssas_client.RemotePowerBI, "list_datasets", return_value=[
+                    {"id": "test-ds1", "name": "Sales Model"},
+                    {"id": "test-ds2", "name": "Other Model"},
+                ]) as datasets:
+            with self.assertRaisesRegex(RuntimeError, "no default model"):
+                server._get_connection()
+            datasets.assert_not_called()
+            discovery = server.handle_tool_call("discover", {})
+            self.assertIn("Other Model", discovery)
+            self.assertNotIn("test-prod", discovery)
+            tools = {tool["name"]: tool["inputSchema"] for tool in server._available_tools()}
+            self.assertIn("model", tools["run_dax"]["required"])
+            self.assertNotIn("get_tables", tools)
+            for selection, expected in (("test-ds2", "Other Model"), ("Sales Model", "Sales Model")):
+                conn, _, db, _, _ = server._get_connection(model=selection)
+                self.assertEqual(db, expected)
+                self.assertEqual(conn.get_info()["workspace_id"], "test-dev")
+            with self.assertRaisesRegex(RuntimeError, "exact model match"):
+                server._get_connection(model="Outside Model")
+            self.assertTrue(all(call.args == ("test-dev",) for call in datasets.call_args_list))
+            schema.assert_not_called()
+
+    def test_fixed_profile_rejects_model_override(self):
+        with patch.object(server, "RemotePowerBI") as client:
+            with self.assertRaisesRegex(RuntimeError, "cannot select another"):
+                server._get_connection(model="Other Model")
+            client.assert_not_called()
+
+
+class FendiProfileLauncherTests(unittest.TestCase):
+    def test_dev_launcher_clears_inherited_default_model(self):
+        config_data = {
+            "mcpServers": {
+                "fendi-prod": {"env": {
+                    "PBI_XMLA_SERVER": "prod-server",
+                    "PBI_XMLA_DATABASE": "fixed-prod-model",
+                    "PBI_USERNAME": "test-user",
+                    "PBI_PASSWORD": "test-password",
+                }},
+                "fendi-dev": {"env": {"PBI_XMLA_SERVER": "dev-workspace"}},
+            },
+        }
+        snapshot = {}
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "mcp.json"
+            config.write_text(json.dumps(config_data), encoding="utf-8")
+            with patch.object(sys, "argv", ["launch_fendi_mcp.py", str(config), "fendi-dev"]), \
+                    patch.dict(server.os.environ, {"PBI_XMLA_DATABASE": "stale-prod-model"}), \
+                    patch.object(server, "main", side_effect=lambda: snapshot.update(server.os.environ)):
+                launch_fendi_mcp.main()
+
+        self.assertNotIn("PBI_XMLA_DATABASE", snapshot)
+        self.assertEqual(snapshot["PBI_XMLA_SERVER"], "dev-workspace")
+        self.assertEqual(snapshot["PBI_SELECT_MODEL"], "1")
+        self.assertEqual(snapshot["PBI_REMOTE_ONLY"], "1")
+        self.assertEqual(snapshot["PBI_PASSWORD"], "test-password")
+
+    def test_dev_launcher_requires_profile_workspace_not_inherited_server(self):
+        config_data = {
+            "mcpServers": {
+                "fendi-prod": {"env": {
+                    "PBI_XMLA_SERVER": "prod-server",
+                    "PBI_XMLA_DATABASE": "fixed-prod-model",
+                }},
+                "fendi-dev": {"env": {}},
+            },
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "mcp.json"
+            config.write_text(json.dumps(config_data), encoding="utf-8")
+            with patch.object(sys, "argv", ["launch_fendi_mcp.py", str(config), "fendi-dev"]), \
+                    patch.dict(server.os.environ, {"PBI_XMLA_SERVER": "inherited-prod-server"}):
+                with patch.object(server, "main") as run_server, self.assertRaises(SystemExit) as error:
+                    launch_fendi_mcp.main()
+                self.assertEqual(error.exception.code, 2)
+                run_server.assert_not_called()
 
 
 class McpAuthenticationTests(unittest.TestCase):

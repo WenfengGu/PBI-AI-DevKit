@@ -73,6 +73,26 @@ Open a PBIX file in Power BI Desktop and you're ready to go.
 
 Do not run `deploy.ps1` over an existing installation: it replaces the install directory.
 
+### FENDI PROD and DEV profiles
+
+The optional `launch_fendi_mcp.py` starts a dedicated read-only profile. Configure both profiles in your local MCP config and pass that config path and profile name to the launcher. Use `fendi-prod` with its fixed semantic model; `fendi-dev` needs only the DEV workspace URL. In DEV, call `discover` first, then pass the exact model name or ID as `model` to `run_dax` or `get_model_info`. DEV has no default model.
+
+Example launcher arguments (replace paths and connection values locally; do not commit credentials or workspace details):
+
+```json
+{
+  "command": "C:\\path\\to\\python.exe",
+  "args": [
+    "-u",
+    "C:\\path\\to\\PBI-AI-DevKit\\launch_fendi_mcp.py",
+    "C:\\path\\to\\your-mcp-config.json",
+    "fendi-dev"
+  ]
+}
+```
+
+In the local config, define `fendi-prod` with `PBI_XMLA_SERVER` and its fixed `PBI_XMLA_DATABASE`; define `fendi-dev` with only `PBI_XMLA_SERVER` pointing at the intended workspace. The launcher can reuse PROD authentication settings when needed, but DEV never inherits PROD's model selection. These profiles are read-only and do not fall back to local Power BI Desktop or each other.
+
 ### Manual Setup
 
 1. `git clone` this repo
@@ -103,7 +123,7 @@ Remote connections now **skip XMLA entirely** and go directly to **REST API + BI
 
 ### Live Connection Auto-Fallback
 
-Introduced in v1.7.0; the behavior below describes v1.8.2.
+Introduced in v1.7.0; the behavior below describes v1.8.3.
 
 In `auto` mode, when a thin-report PBIX has no local model database:
 
@@ -231,6 +251,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| **1.8.3** | 2026-12-13 | Separate FENDI profiles; DEV workspace model discovery with required exact per-call selection |
 | **1.8.2** | 2026-12-12 | Remote REST+BIM validation, relationship metadata, model graph, snapshot, DAX search and BPA fixes |
 | **1.8.1** | 2026-12-12 | MCP reliability, DMV column metadata compatibility, accurate tool errors and complete runtime dependencies |
 | **1.8.0** | 2026-07-26 | Remote strategy optimized: skip XMLA, REST+BIM direct, BIM auto-discovery, SSL fix |
@@ -246,7 +267,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Item | Detail |
 |------|--------|
-| Version | 1.8.2 |
+| Version | 1.8.3 |
 | License | MIT |
 | Python | 3.11+ |
 | Dependencies | `requirements.txt` (pythonnet, msal, requests, urllib3) and Power BI Desktop |
@@ -259,6 +280,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 ```
 +-- server.py               MCP server (26 tools, dual-mode)
 +-- ssas_client.py           Connection layer (local + remote + BIM)
++-- launch_fendi_mcp.py      Read-only FENDI PROD/DEV profile launcher
 +-- bpa.py                   DAX Best Practice Analyzer (18 rules)
 +-- dependency_tracker.py    Measure dependency tracker
 +-- bim_reader.py            BIM file reader/writer

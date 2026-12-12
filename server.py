@@ -58,7 +58,7 @@ from report_parser import ReportParser, VISUAL_LABELS, SKIP_TYPES
 from dax_safe_modify import DaxModifier
 
 SERVER_NAME = "powerbi-model"
-SERVER_VERSION = "1.8.2"
+SERVER_VERSION = "1.8.3"
 
 # ──────────────────────────────────────────────────────────────
 #  MCP Protocol
@@ -461,11 +461,53 @@ TOOLS = [
     },
 ]
 
+_REMOTE_TOOLS = {"discover", "get_model_info", "run_dax", "validate_dax_change"}
+_REMOTE_BIM_TOOLS = {
+    "get_tables", "get_measures", "get_columns", "search_dax", "get_relationships",
+    "validate_dax", "export_model_snapshot", "get_model_graph", "bpa_analyze",
+    "dependency_analyze",
+}
+
+
+def _remote_only() -> bool:
+    return os.environ.get("PBI_REMOTE_ONLY") == "1"
+
+
+def _select_model() -> bool:
+    return _remote_only() and os.environ.get("PBI_SELECT_MODEL") == "1"
+
+
+def _available_tools() -> list[dict]:
+    if not _remote_only():
+        return TOOLS
+    if _select_model():
+        tools = []
+        for tool in TOOLS:
+            name = tool["name"]
+            if name not in _REMOTE_TOOLS:
+                continue
+            if name == "discover":
+                tool = {**tool, "description": "Verify the configured DEV workspace and list its visible semantic models."}
+            elif name in ("run_dax", "get_model_info"):
+                schema = tool["inputSchema"]
+                properties = {key: value for key, value in schema["properties"].items() if key != "port"}
+                properties["model"] = {
+                    "type": "string",
+                    "description": "Exact semantic model name or ID from discover in this workspace.",
+                }
+                tool = {**tool, "inputSchema": {
+                    **schema, "properties": properties, "required": [*schema.get("required", []), "model"],
+                }}
+            tools.append(tool)
+        return tools
+    names = _REMOTE_TOOLS | _REMOTE_BIM_TOOLS if os.environ.get("PBI_BIM_PATH") else _REMOTE_TOOLS
+    return [tool for tool in TOOLS if tool["name"] in names]
+
 # ──────────────────────────────────────────────────────────────
 #  Helpers
 # ──────────────────────────────────────────────────────────────
 
-def _get_connection(port: int = None, mode: str = "auto"):
+def _get_connection(port: int = None, mode: str = "auto", *, model: str | None = None):
     """Get connection with local-first, remote-fallback strategy.
 
     Returns (conn, port, db, title, is_remote).
@@ -481,6 +523,25 @@ def _get_connection(port: int = None, mode: str = "auto"):
     remote_server = os.environ.get("PBI_XMLA_SERVER", "")
     remote_db = os.environ.get("PBI_XMLA_DATABASE", "")
     bim_path = os.environ.get("PBI_BIM_PATH", "")
+
+    if _remote_only():
+        if mode not in ("auto", "remote") or port is not None:
+            raise RuntimeError("This MCP profile only supports its configured remote model; local ports are disabled.")
+        if _select_model():
+            if not isinstance(model, str) or not model.strip():
+                raise RuntimeError("Specify a semantic model from discover; this DEV profile has no default model.")
+            remote_db, bim_path = model, ""
+        elif model is not None:
+            raise RuntimeError("This MCP profile is fixed to its configured model and cannot select another.")
+        if not remote_server.strip() or not remote_db.strip():
+            raise RuntimeError("Remote-only profiles require PBI_XMLA_SERVER and PBI_XMLA_DATABASE.")
+        if bim_path:
+            conn = RemotePowerBIWithSchema(remote_server, remote_db, bim_path, exact_target=True)
+            conn.load_schema()
+        else:
+            conn = RemotePowerBI(remote_server, remote_db, exact_target=True)
+        info = conn.get_info()
+        return conn, None, info["database"], remote_server, True
 
     def _check_live_connection(conn, inst, close_conn=True):
         """Check if a local connection is actually a live connection.
@@ -781,11 +842,37 @@ def _remote_relationship_details(relationship: dict) -> tuple[str, str, str, str
 
 def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
     try:
+        if _remote_only() and not any(tool["name"] == tool_name for tool in _available_tools()):
+            return ToolFailure("Tool unavailable in this read-only remote profile; schema tools require an explicitly configured BIM.")
         if tool_name == "discover":
             lines = []
             remote_server = os.environ.get("PBI_XMLA_SERVER", "")
             remote_db = os.environ.get("PBI_XMLA_DATABASE", "")
             bim_path = os.environ.get("PBI_BIM_PATH", "")
+
+            if _select_model():
+                client = RemotePowerBI(remote_server, exact_target=True)
+                workspace_id, models = client.list_models_in_exact_workspace()
+                lines = [
+                    "Mode: Remote only (read-only, model selected per call)",
+                    f"Server: {remote_server}",
+                    f"Workspace ID: {workspace_id}",
+                    "Semantic models (no default):",
+                ]
+                lines.extend(f"  - {model['name']} (ID: {model['id']})" for model in models)
+                if not models:
+                    lines.append("  No visible semantic models.")
+                return "\n".join(lines)
+
+            if _remote_only():
+                conn, _, _, _, _ = _get_connection(arguments.get("port"))
+                info = conn.get_info()
+                return (
+                    "Mode: Remote only (read-only, exact target)\n"
+                    f"Server: {info['server']}\nModel: {info['database']}\n"
+                    f"Workspace ID: {info['workspace_id']}\nDataset ID: {info['dataset_id']}\n"
+                    f"BIM: {bim_path or 'not configured'}"
+                )
 
             # Local
             instances = discover_pbi_instances()
@@ -831,7 +918,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
             return "\n".join(lines)
 
         elif tool_name == "get_model_info":
-            conn, port, db, title, is_remote = _get_connection(arguments.get("port"))
+            conn, port, db, title, is_remote = _get_connection(arguments.get("port"), model=arguments.get("model"))
             if is_remote and hasattr(conn, 'get_model_info'):
                 info = conn.get_model_info()
                 return (
@@ -1028,7 +1115,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
 
         elif tool_name == "run_dax":
             query = arguments.get("query", "")
-            conn, port, db, title, is_remote = _get_connection(arguments.get("port"))
+            conn, port, db, title, is_remote = _get_connection(arguments.get("port"), model=arguments.get("model"))
             try:
                 if is_remote:
                     rows = conn.execute_dax(query)
@@ -1979,7 +2066,7 @@ def main():
             elif method == "notifications/initialized":
                 pass
             elif method == "tools/list":
-                send_response(req_id, {"tools": TOOLS})
+                send_response(req_id, {"tools": _available_tools()})
             elif method == "tools/call":
                 params = request.get("params", {})
                 if not isinstance(params, dict):
