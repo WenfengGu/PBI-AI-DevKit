@@ -147,7 +147,7 @@ Remote connections now **skip XMLA entirely** and go directly to **REST API + BI
 
 ### Live Connection Auto-Fallback
 
-Introduced in v1.7.0; the behavior below describes v1.8.1.
+Introduced in v1.7.0; the behavior below describes v1.8.2.
 
 In `auto` mode, when a thin-report PBIX has no local model database:
 
@@ -292,6 +292,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| **1.8.2** | 2026-12-12 | Remote REST+BIM validation, relationship metadata, model graph, snapshot, DAX search and BPA fixes |
 | **1.8.1** | 2026-12-12 | MCP reliability, DMV column metadata compatibility, accurate tool errors and complete runtime dependencies |
 | **1.8.0** | 2026-07-26 | Remote strategy optimized: skip XMLA, REST+BIM direct, BIM auto-discovery, SSL fix |
 | **1.7.0** | 2026-07-23 | Live connection auto-detection & fallback, discover PBIX path, cloud detection, DAX error parsing |
@@ -306,7 +307,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Item | Detail |
 |------|--------|
-| Version | 1.8.1 (2026-12-12) |
+| Version | 1.8.2 (2026-12-12) |
 | License | MIT |
 | Python | 3.11+ |
 | Dependencies | `requirements.txt` (pythonnet, msal, requests, urllib3) and Power BI Desktop |

@@ -16,6 +16,7 @@ import json
 import traceback
 import logging
 import time
+import uuid
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,7 +58,7 @@ from report_parser import ReportParser, VISUAL_LABELS, SKIP_TYPES
 from dax_safe_modify import DaxModifier
 
 SERVER_NAME = "powerbi-model"
-SERVER_VERSION = "1.8.1"
+SERVER_VERSION = "1.8.2"
 
 # ──────────────────────────────────────────────────────────────
 #  MCP Protocol
@@ -747,6 +748,33 @@ def _clean_column_name(name: str) -> str:
     return name
 
 
+def _remote_relationship_details(relationship: dict) -> tuple[str, str, str, str, bool, str]:
+    """Normalize BIM relationship fields and apply Tabular defaults."""
+    from_table = relationship.get("fromTable", relationship.get("FromTable", "?"))
+    from_column = relationship.get("fromColumn", relationship.get("FromColumn", "?"))
+    to_table = relationship.get("toTable", relationship.get("ToTable", "?"))
+    to_column = relationship.get("toColumn", relationship.get("ToColumn", "?"))
+    active = relationship.get("isActive", relationship.get("IsActive", True))
+    is_active = str(active).lower() not in ("false", "0", "no")
+
+    cross_filter = relationship.get(
+        "crossFilteringBehavior",
+        relationship.get("CrossFilteringBehavior"),
+    )
+    cross_filter = str(cross_filter or "").lower()
+    if cross_filter in ("both", "bothdirections", "2"):
+        cross_filter = "Both"
+    elif cross_filter in ("single", "onedirection", "1", ""):
+        cross_filter = "Single"
+    else:
+        cross_filter = str(relationship.get(
+            "crossFilteringBehavior",
+            relationship.get("CrossFilteringBehavior", "?"),
+        ))
+
+    return from_table, from_column, to_table, to_column, is_active, cross_filter
+
+
 # ──────────────────────────────────────────────────────────────
 #  Tool Handlers
 # ──────────────────────────────────────────────────────────────
@@ -987,8 +1015,11 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
 
             lines = [f"Model: {db}", f"Measures with '{pattern}': {len(matches)}", "=" * 60]
             for m in matches:
-                lines.append(f"\n[{m['_TableName']}] {m['Name']}")
-                for eline in (m["Expression"] or "").strip().split("\n"):
+                table = m.get("TableName") or m.get("_TableName") or "?"
+                name = m.get("Name", "?")
+                expression = m.get("Expression") or ""
+                lines.append(f"\n[{table}] {name}")
+                for eline in expression.strip().split("\n"):
                     if pattern.lower() in eline.lower():
                         lines.append(f"  >>> {eline.strip()}")
                     else:
@@ -1161,11 +1192,13 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
                 rels = conn.get_relationships()
                 lines = [f"Model: {db} (BIM Schema)", f"Relationships: {len(rels)}", "=" * 60]
                 for r in rels:
-                    active = "ACTIVE" if r.get("IsActive") else "INACTIVE"
-                    cross = {"1": "Single", "2": "Both"}.get(str(r.get("CrossFilteringBehavior", "")), "?")
+                    from_table, from_column, to_table, to_column, is_active, cross = (
+                        _remote_relationship_details(r)
+                    )
+                    active = "ACTIVE" if is_active else "INACTIVE"
                     lines.append(
-                        f"  [{r.get('FromTable', '?')}] {r.get('FromColumn', '?')} "
-                        f"-> [{r.get('ToTable', '?')}] {r.get('ToColumn', '?')} "
+                        f"  [{from_table}] {from_column} "
+                        f"-> [{to_table}] {to_column} "
                         f" [{active}] [CrossFilter={cross}]"
                     )
                 return "\n".join(lines)
@@ -1201,26 +1234,91 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
             expression = arguments.get("expression", "")
             conn, port, db, title, is_remote = _get_connection(arguments.get("port"))
             try:
-                cmd = conn.CreateCommand()
-                cmd.CommandText = f"DEFINE MEASURE 'KPI'[_ClaudeValidate] = {expression} EVALUATE ROW(\"x\", [_ClaudeValidate])"
-                reader = cmd.ExecuteReader()
-                reader.Close()
+                if is_remote:
+                    tables = conn.get_tables()
+                    if not tables:
+                        return ToolFailure("Cannot validate DAX: the remote BIM schema contains no tables.")
+                    table = tables[0]["Name"].replace("'", "''")
+                    measure = f"_McpValidate_{uuid.uuid4().hex}"
+                    query = (
+                        f"DEFINE MEASURE '{table}'[{measure}] = {expression}\n"
+                        f'EVALUATE ROW("x", [{measure}])'
+                    )
+                    conn.execute_dax(query)
+                else:
+                    cmd = conn.CreateCommand()
+                    cmd.CommandText = f"DEFINE MEASURE 'KPI'[_ClaudeValidate] = {expression} EVALUATE ROW(\"x\", [_ClaudeValidate])"
+                    reader = cmd.ExecuteReader()
+                    reader.Close()
                 return f"VALID: {expression}"
             except Exception as e:
                 return ToolFailure(f"INVALID: {str(e)[:300]}")
             finally:
-                conn.Close()
+                conn.close() if is_remote else conn.Close()
 
         elif tool_name == "export_model_snapshot":
             import json, datetime
             conn, port, db, title, is_remote = _get_connection(arguments.get("port"))
             try:
+                if is_remote and hasattr(conn, "get_tables"):
+                    tables = conn.get_tables()
+                    measures = conn.get_measures()
+                    columns = [
+                        (table["Name"], column)
+                        for table in tables
+                        for column in conn.get_columns(table["Name"])
+                    ]
+                    relationships = [
+                        _remote_relationship_details(rel)
+                        for rel in conn.get_relationships()
+                    ]
+                    snapshot = {
+                        "exported_at": datetime.datetime.now().isoformat(),
+                        "database": db,
+                        "summary": {
+                            "tables": len(tables),
+                            "visible_tables": sum(
+                                str(table.get("IsHidden", "")).lower() != "true"
+                                for table in tables
+                            ),
+                            "measures": len(measures),
+                            "columns": len(columns),
+                            "relationships": len(relationships),
+                        },
+                        "tables": [
+                            {
+                                "name": table["Name"],
+                                "hidden": str(table.get("IsHidden", "")).lower() == "true",
+                            }
+                            for table in tables
+                        ],
+                        "measures": [
+                            {
+                                "name": measure["Name"],
+                                "table": measure.get("TableName", "?"),
+                                "expression": measure.get("Expression", ""),
+                                "errorMessage": measure.get("ErrorMessage", ""),
+                            }
+                            for measure in measures
+                        ],
+                        "relationships": [
+                            {
+                                "from": f"{from_table}[{from_column}]",
+                                "to": f"{to_table}[{to_column}]",
+                                "active": is_active,
+                            }
+                            for from_table, from_column, to_table, to_column,
+                            is_active, _ in relationships
+                        ],
+                    }
+                    return json.dumps(snapshot, indent=2, ensure_ascii=False)
+
                 tables = get_all_tables(conn)
                 measures = get_all_measures(conn)
                 columns = execute_dmv(conn, "SELECT * FROM $SYSTEM.TMSCHEMA_COLUMNS")
                 rels = execute_dmv(conn, "SELECT * FROM $SYSTEM.TMSCHEMA_RELATIONSHIPS")
             finally:
-                conn.Close()
+                conn.close() if is_remote else conn.Close()
 
             tid_to_name = {t["ID"]: t["Name"] for t in tables}
             cid_to_name = {}
@@ -1483,11 +1581,47 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
         elif tool_name == "get_model_graph":
             conn, port, db, title, is_remote = _get_connection(arguments.get("port"))
             try:
+                if is_remote and hasattr(conn, "get_tables"):
+                    tables = conn.get_tables()
+                    columns_by_table = {
+                        table["Name"]: conn.get_columns(table["Name"])
+                        for table in tables
+                    }
+                    rels = conn.get_relationships()
+                    lines = [
+                        f"Model: {db}",
+                        f"Tables: {len(tables)} ({sum(str(t.get('IsHidden', '')).lower() != 'true' for t in tables)} visible)",
+                        "=" * 60,
+                        "\n-- TABLES --",
+                    ]
+                    for table in tables:
+                        table_name = table["Name"]
+                        hidden = " [HIDDEN]" if str(table.get("IsHidden", "")).lower() == "true" else ""
+                        lines.append(f"\n[{table_name}]{hidden}")
+                        columns = columns_by_table[table_name]
+                        for column in columns[:5]:
+                            source = f" <- {column['SourceColumn']}" if column.get("SourceColumn") else ""
+                            lines.append(f"  - {column['Name']} ({column['DataType']}){source}")
+                        if len(columns) > 5:
+                            lines.append(f"  ... ({len(columns) - 5} more columns)")
+
+                    lines.append(f"\n-- RELATIONSHIPS ({len(rels)}) --")
+                    for relationship in rels:
+                        from_table, from_column, to_table, to_column, is_active, cross = (
+                            _remote_relationship_details(relationship)
+                        )
+                        active = "ACTIVE" if is_active else "INACTIVE"
+                        lines.append(
+                            f"  [{from_table}] {from_column} -> "
+                            f"[{to_table}] {to_column} [{active}] [CrossFilter={cross}]"
+                        )
+                    return "\n".join(lines)
+
                 tables = get_all_tables(conn)
                 rels = execute_dmv(conn, "SELECT * FROM $SYSTEM.TMSCHEMA_RELATIONSHIPS")
                 columns = execute_dmv(conn, "SELECT * FROM $SYSTEM.TMSCHEMA_COLUMNS")
             finally:
-                conn.Close()
+                conn.close() if is_remote else conn.Close()
 
             tid_to_name = {t["ID"]: t["Name"] for t in tables}
             cid_to_name = {}
@@ -1531,6 +1665,8 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
                 all_measures = conn.get_measures(table_filter=table_filter or None)
                 if not all_measures:
                     return f"No measures found to analyze (table_filter={table_filter})."
+                for measure in all_measures:
+                    measure["_TableName"] = measure.get("TableName", "?")
                 return analyze_measures(all_measures)
 
             if is_remote:
@@ -1567,8 +1703,7 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
                 tables = conn.get_tables()
                 table_names = [t['Name'] for t in tables]
                 for m in all_measures:
-                    if '_TableName' not in m:
-                        m['_TableName'] = m.get('TableName', '?')
+                    m['_TableName'] = m.get('TableName') or m.get('_TableName', '?')
                 tracker = build_and_analyze(all_measures, table_names)
                 if measure_name:
                     return tracker.format_dependencies(measure_name, table if table else None)

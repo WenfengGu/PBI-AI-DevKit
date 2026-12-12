@@ -4,6 +4,20 @@ All notable changes to the PBI AI DevKit project.
 
 ---
 
+## [1.8.2] - 2026-12-12
+
+### Fixed
+- Support remote REST+BIM DAX validation with a query-scoped temporary measure; keep the measure out of the model.
+- Use BIM metadata for remote model graphs and JSON snapshots instead of local SSAS DMV commands.
+- Normalize BIM relationship property names and Tabular defaults for active status and cross-filter direction.
+- Preserve measure table names when rendering DAX search and BPA results.
+- Include source-column names when reading remote BIM columns.
+
+### Added
+- Offline regression tests for remote schema search, relationship formatting, DAX validation, model graphs, snapshots, and BPA attribution.
+
+---
+
 ## [1.8.1] - 2026-12-12
 
 ### Fixed

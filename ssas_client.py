@@ -788,7 +788,12 @@ class RemotePowerBIWithSchema(RemotePowerBI):
         if not t:
             return []
         return [
-            {'Name': c, 'DataType': i['dataType'], 'IsHidden': str(i['isHidden'])}
+            {
+                'Name': c,
+                'DataType': i['dataType'],
+                'IsHidden': str(i['isHidden']),
+                'SourceColumn': i['sourceColumn'],
+            }
             for c, i in t['columns'].items()
         ]
 

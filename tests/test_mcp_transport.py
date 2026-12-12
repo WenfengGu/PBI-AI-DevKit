@@ -128,6 +128,151 @@ class ColumnMetadataTests(unittest.TestCase):
         self.assertEqual(rows[1]["SourceColumn"], "AmountRaw")
 
 
+class RemoteSchemaToolTests(unittest.TestCase):
+    class RemoteClient:
+        def __init__(self):
+            self.closed = False
+            self.relationships = [
+                {
+                    "fromTable": "Calendar",
+                    "fromColumn": "Date",
+                    "toTable": "Sales",
+                    "toColumn": "Date",
+                    "crossFilteringBehavior": None,
+                },
+                {
+                    "fromTable": "Customer",
+                    "fromColumn": "ID",
+                    "toTable": "Sales",
+                    "toColumn": "CustomerID",
+                    "isActive": False,
+                    "crossFilteringBehavior": "bothDirections",
+                },
+            ]
+            self.measures = [
+                {
+                    "Name": "% Appointment Rate",
+                    "TableName": "KPI_Curr_CN",
+                    "Expression": "DIVIDE([Checked In], [Contacted])",
+                    "DisplayFolder": "Appointments",
+                    "FormatString": "",
+                },
+            ]
+
+        def close(self):
+            self.closed = True
+
+        def get_tables(self):
+            return [
+                {"Name": "Calendar", "IsHidden": "False"},
+                {"Name": "Sales", "IsHidden": "False"},
+                {"Name": "KPI_Curr_CN", "IsHidden": "True"},
+            ]
+
+        def get_columns(self, table_name):
+            columns = {
+                "Calendar": [
+                    {"Name": "Date", "DataType": "dateTime", "IsHidden": "False",
+                     "SourceColumn": "Date"},
+                ],
+                "Sales": [
+                    {"Name": "Date", "DataType": "dateTime", "IsHidden": "False",
+                     "SourceColumn": "SalesDate"},
+                    {"Name": "CustomerID", "DataType": "string", "IsHidden": "False",
+                     "SourceColumn": "CustomerID"},
+                ],
+                "KPI_Curr_CN": [],
+            }
+            return columns[table_name]
+
+        def get_measures(self, **_filters):
+            return [dict(measure) for measure in self.measures]
+
+        def search_dax(self, _pattern, _case_sensitive):
+            return [dict(measure) for measure in self.measures]
+
+        def get_relationships(self):
+            return [dict(relationship) for relationship in self.relationships]
+
+        def execute_dax(self, query):
+            self.validation_query = query
+            return [{"[x]": 2}]
+
+    def setUp(self):
+        self.remote = self.RemoteClient()
+        self.connection = self.enterContext(
+            patch.object(
+                server,
+                "_get_connection",
+                return_value=(self.remote, None, "target Sales", "", True),
+            )
+        )
+
+    def test_search_dax_uses_remote_table_name(self):
+        result = server.handle_tool_call("search_dax", {"pattern": "DIVIDE"})
+
+        self.assertIn("[KPI_Curr_CN] % Appointment Rate", result)
+        self.assertIn(">>> DIVIDE([Checked In], [Contacted])", result)
+
+    def test_relationships_normalize_bim_keys_and_default_values(self):
+        result = server.handle_tool_call("get_relationships", {})
+
+        self.assertIn("[Calendar] Date -> [Sales] Date  [ACTIVE] [CrossFilter=Single]", result)
+        self.assertIn("[Customer] ID -> [Sales] CustomerID  [INACTIVE] [CrossFilter=Both]", result)
+
+    def test_remote_dax_validation_uses_query_scoped_measure(self):
+        result = server.handle_tool_call("validate_dax", {"expression": "1 + 1"})
+
+        self.assertEqual(result, "VALID: 1 + 1")
+        self.assertIn("DEFINE MEASURE 'Calendar'[_McpValidate_", self.remote.validation_query)
+        self.assertIn("EVALUATE ROW(\"x\", [_McpValidate_", self.remote.validation_query)
+        self.assertTrue(self.remote.closed)
+
+    def test_remote_dax_validation_reports_query_errors(self):
+        with patch.object(self.remote, "execute_dax", side_effect=RuntimeError("invalid expression")):
+            result = server.handle_tool_call("validate_dax", {"expression": "NOT VALID DAX"})
+
+        self.assertIsInstance(result, server.ToolFailure)
+        self.assertIn("INVALID: invalid expression", result.text)
+        self.assertTrue(self.remote.closed)
+
+    def test_remote_model_graph_uses_bim_metadata(self):
+        with patch.object(server, "execute_dmv", side_effect=AssertionError("local DMV used")):
+            result = server.handle_tool_call("get_model_graph", {})
+
+        self.assertIn("Tables: 3 (2 visible)", result)
+        self.assertIn("SalesDate", result)
+        self.assertIn("[Calendar] Date -> [Sales] Date [ACTIVE] [CrossFilter=Single]", result)
+        self.assertIn("[Customer] ID -> [Sales] CustomerID [INACTIVE] [CrossFilter=Both]", result)
+        self.assertTrue(self.remote.closed)
+
+    def test_remote_snapshot_uses_bim_metadata(self):
+        import json
+
+        with patch.object(server, "execute_dmv", side_effect=AssertionError("local DMV used")):
+            result = server.handle_tool_call("export_model_snapshot", {})
+
+        snapshot = json.loads(result)
+        self.assertEqual(snapshot["summary"], {
+            "tables": 3,
+            "visible_tables": 2,
+            "measures": 1,
+            "columns": 3,
+            "relationships": 2,
+        })
+        self.assertEqual(snapshot["measures"][0]["table"], "KPI_Curr_CN")
+        self.assertEqual(snapshot["relationships"][0]["from"], "Calendar[Date]")
+        self.assertTrue(snapshot["relationships"][0]["active"])
+        self.assertFalse(snapshot["relationships"][1]["active"])
+        self.assertTrue(self.remote.closed)
+
+    def test_remote_bpa_includes_measure_table_name(self):
+        result = server.handle_tool_call("bpa_analyze", {"table_filter": "KPI_Curr_CN"})
+
+        self.assertIn("[KPI_Curr_CN] % Appointment Rate", result)
+        self.assertNotIn("[?] % Appointment Rate", result)
+
+
 class McpAuthenticationTests(unittest.TestCase):
     def setUp(self):
         self.app = Mock()
