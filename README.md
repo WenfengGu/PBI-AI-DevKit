@@ -108,6 +108,31 @@ Example launcher arguments (replace paths and connection values locally; do not 
 
 In the local config, define `fendi-prod` with `PBI_XMLA_SERVER` and its fixed `PBI_XMLA_DATABASE`; define `fendi-dev` with only `PBI_XMLA_SERVER` pointing at the intended workspace. The launcher can reuse PROD authentication settings when needed, but DEV never inherits PROD's model selection. These profiles are read-only and do not fall back to local Power BI Desktop or each other.
 
+### 本地 BIM 编辑（独立 MCP）
+
+将以下条目加入本机 `.mcp.json` 的 `mcpServers`，并将路径替换为实际安装路径。不需要 SSAS 端口、打开 Power BI Desktop 或配置云端凭据，也不会改变已有的 FENDI 配置。
+
+```json
+"pbi-bim-local": {
+  "command": "C:\\path\\to\\python.exe",
+  "args": ["-u", "C:\\path\\to\\PBI-AI-DevKit\\server.py", "--bim-local"]
+}
+```
+
+1. `bim_read_model`：传入 `.bim` 文件的绝对路径 `bim_path`，查看模型摘要。加上 `table_name` 可查看列、度量名称和分区；再加 `measure_name` 或 `partition_name` 读取对应表达式。`expression_name` 用于读取共享 M 表达式。
+2. `bim_validate_structure`：检查 JSON、表内重名、度量表达式格式和关系引用等基本结构。不是 Power BI 引擎校验。
+3. `bim_edit_measure`：传入文件路径、精确表名、精确度量名和完整的新 `expression`。默认只预览。确认后用同样参数加 `apply: true` 和预览返回的 `sha256`（作为 `expected_sha256`）提交。文件已变化则拒绝保存。
+4. `bim_edit_partition`：编辑现有 M 或计算表 DAX 分区；不支持增量刷新策略分区。`bim_edit_expression` 可编辑已有的共享 M 查询／参数表达式。
+5. `bim_create_table`：预览或创建带显式列定义和单个 M／计算 DAX 分区的基础表。提交前须检查 `columns` 的列名、数据类型和源列映射。M 查询输出、DAX 计算结果与列定义之间的对应关系无法离线验证。
+
+所有写入默认只预览；用户审核后用预览返回的 `sha256` 提交。写入使用同目录临时文件原子替换，备份原始字节且不会覆盖已有备份；文件从预览后发生变化则拒绝写入。DAX 检查仅涵盖基本结构，不验证函数、引用或运行结果；M 不做语法或数据源验证。无法连接 Power BI 引擎的工具不能保证新表／分区能处理成功。请先复制 BIM，在 Tabular Editor 验证；避免同时由 MCP 和 Tabular Editor 保存同一文件。
+
+### 本地 Power Query 修改
+
+Power Query 修改仅适用于 Power BI Desktop 中当前打开的本地模型。先调用 `discover` 并确认目标 PBIX 的端口；用 `read_power_query_partition` 读取指定表的完整 M 分区和分区名。调用 `update_power_query` 默认只返回完整差异和预览 `sha256`；审核无误后，再以相同的表、分区和 M 代码传入 `apply: true` 及该 `expected_sha256`。
+
+此操作通过 TOM 更新 Desktop 内存中的指定 M 分区，不直接编辑 PBIX 文件、不刷新数据、不发布。成功后仍须在 Power BI Desktop 中检查 Power Query 并保存 PBIX；建议只对副本操作。M 语法和数据源不会在写入时执行验证。如果预览后分区内容有变化，应用会被拒绝。旧版按文件路径重写整个 `DataMashup` 模块的行为已停用，避免意外覆盖同一模块中的其他查询。
+
 ### Troubleshooting Claude Code MCP hangs
 
 - Check the `command` and `args` in the active `.mcp.json`. A workspace copy and the installed copy under `%USERPROFILE%\PBI-AI-DevKit` may differ; patch the copy actually launched.
@@ -167,7 +192,7 @@ Remote connections now **skip XMLA entirely** and go directly to **REST API + BI
 
 ### Live Connection Auto-Fallback
 
-Introduced in v1.7.0; the behavior below describes v1.8.3.
+Introduced in v1.7.0; the behavior below describes v1.8.4.
 
 In `auto` mode, when a thin-report PBIX has no local model database:
 
@@ -312,6 +337,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| **1.8.4** | 2026-12-13 | Standalone offline BIM MCP: read and validate BIM, preview-safe measure/M/DAX partition edits, shared M expressions, and basic table creation |
 | **1.8.3** | 2026-12-13 | Separate FENDI profiles; DEV workspace model discovery with required exact per-call selection |
 | **1.8.2** | 2026-12-12 | Remote REST+BIM validation, relationship metadata, model graph, snapshot, DAX search and BPA fixes |
 | **1.8.1** | 2026-12-12 | MCP reliability, DMV column metadata compatibility, accurate tool errors and complete runtime dependencies |
@@ -328,7 +354,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Item | Detail |
 |------|--------|
-| Version | 1.8.3 (2026-12-13) |
+| Version | 1.8.4 (2026-12-13) |
 | License | MIT |
 | Python | 3.11+ |
 | Dependencies | `requirements.txt` (pythonnet, msal, requests, urllib3) and Power BI Desktop |

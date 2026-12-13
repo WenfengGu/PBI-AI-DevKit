@@ -4,6 +4,17 @@ All notable changes to the PBI AI DevKit project.
 
 ---
 
+## [1.8.4] - 2026-12-13
+
+### Added
+- Add an independent `--bim-local` MCP profile for reading, structurally validating, editing existing measure and partition expressions, editing shared M expressions, and creating basic M/calculated tables without SSAS.
+- Add complete M partition reads and two-phase preview/apply edits against a running local Power BI Desktop model through TOM.
+
+### Fixed
+- Save BIM changes by atomic replacement, preserve original bytes in unique backups, and reject saves from stale previews.
+- Validate DAX bracket structure without treating quoted strings, table names, or comments as syntax.
+- Disable direct PBIX `DataMashup` replacement, which could overwrite unrelated queries in the same M module. M edits now require a live local Desktop model, an approved preview hash, and an explicit save in Desktop; no refresh is triggered.
+
 ## [1.8.3] - 2026-12-13
 
 ### Added
@@ -61,7 +72,7 @@ All notable changes to the PBI AI DevKit project.
 ## [1.7.3] - 2026-10-13
 
 ### Added
-- **`update_power_query` tool (#26)**: Replace Power Query M code directly in the PBIX DataMashup. Accepts `pbix_path`, `table_name`, and `new_code` (complete replacement, not a diff). Auto-creates `.pbix.bak` backup before writing. For local IMPORT mode only — remote Live Connection PBIX files don't contain DataMashup. Use `get_power_query` to read current M code first, then pass the modified full code.
+- **`update_power_query` tool (#26)**: Originally replaced a complete M module in the PBIX DataMashup; this unsafe file-level behavior was disabled in v1.8.4 in favor of editing an exact live M partition through TOM.
 
 ### Changed
 - **`power_query.py` module now included in imports**: `update_m_code()` function imported into `server.py` from `power_query.py` (already existed as a standalone module since v1.0, now exposed as MCP tool).

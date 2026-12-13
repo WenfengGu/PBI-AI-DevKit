@@ -93,6 +93,31 @@ Example launcher arguments (replace paths and connection values locally; do not 
 
 In the local config, define `fendi-prod` with `PBI_XMLA_SERVER` and its fixed `PBI_XMLA_DATABASE`; define `fendi-dev` with only `PBI_XMLA_SERVER` pointing at the intended workspace. The launcher can reuse PROD authentication settings when needed, but DEV never inherits PROD's model selection. These profiles are read-only and do not fall back to local Power BI Desktop or each other.
 
+### Offline BIM editing (separate MCP profile)
+
+Add this entry under `mcpServers` in your local `.mcp.json`, using your installed paths. No SSAS port, running Power BI Desktop, or cloud credentials are required. This does not change the existing FENDI profiles.
+
+```json
+"pbi-bim-local": {
+  "command": "C:\\path\\to\\python.exe",
+  "args": ["-u", "C:\\path\\to\\PBI-AI-DevKit\\server.py", "--bim-local"]
+}
+```
+
+1. `bim_read_model` takes an absolute `bim_path` for a model summary. Add `table_name` for columns, measures, and partitions; add `measure_name` or `partition_name` to read an expression. Use `expression_name` to read a shared M expression.
+2. `bim_validate_structure` checks basic JSON structure, named objects, measure expression shape, and relationship column references. It is not Power BI engine validation.
+3. `bim_edit_measure` takes the path, exact table and measure names, and a complete new DAX `expression`. It previews by default. After review, repeat the call with `apply: true` and the preview's `sha256` as `expected_sha256`. If the file has changed, preview again before saving.
+4. `bim_edit_partition` edits an existing M or calculated-table DAX partition; incremental-refresh policy partitions are not supported. `bim_edit_expression` edits an existing shared M query/parameter expression.
+5. `bim_create_table` previews or creates a basic table with explicit columns and one M or calculated DAX partition. Review column names, data types, and source-column mappings before applying. Offline checks cannot verify M output or DAX results against the declared columns.
+
+All writes preview by default and require the preview's `sha256` to apply. Writes use an atomic replacement in the same directory and byte-for-byte backups that are never overwritten; changed files are rejected as stale. DAX checks cover basic structure, not functions, references, or runtime results. M expressions are not syntax-checked or executed. Without the Power BI engine, successful file edits do not prove a table or partition can process. Work on a copy, verify it in Tabular Editor, and do not save the same file concurrently from both tools.
+
+### Edit Power Query in a local PBIX
+
+Power Query edits target only the local model currently open in Power BI Desktop. Call `discover` and select the port for the intended PBIX, then use `read_power_query_partition` to read the complete M expression and exact partition name. `update_power_query` previews the full diff and returns a `sha256` by default. After reviewing it, apply the same table, partition, and M code with `apply: true` and that preview hash as `expected_sha256`.
+
+The tool uses TOM to update only the selected M partition in Desktop's in-memory model. It does not directly edit the PBIX file, refresh data, or publish. Review the change in Power Query and save the PBIX in Desktop; use a copy for testing. M syntax and data sources are not executed or validated by the write operation. If the partition changes after preview, the apply is rejected. The older file-path-based behavior that replaced an entire `DataMashup` module is disabled because it could overwrite unrelated queries in that module.
+
 ### Manual Setup
 
 1. `git clone` this repo
@@ -123,7 +148,7 @@ Remote connections now **skip XMLA entirely** and go directly to **REST API + BI
 
 ### Live Connection Auto-Fallback
 
-Introduced in v1.7.0; the behavior below describes v1.8.3.
+Introduced in v1.7.0; the behavior below describes v1.8.4.
 
 In `auto` mode, when a thin-report PBIX has no local model database:
 
@@ -251,6 +276,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Version | Date | Highlights |
 |---------|------|------------|
+| **1.8.4** | 2026-12-13 | Standalone offline BIM MCP: read and validate BIM, preview-safe measure/M/DAX partition edits, shared M expressions, and basic table creation |
 | **1.8.3** | 2026-12-13 | Separate FENDI profiles; DEV workspace model discovery with required exact per-call selection |
 | **1.8.2** | 2026-12-12 | Remote REST+BIM validation, relationship metadata, model graph, snapshot, DAX search and BPA fixes |
 | **1.8.1** | 2026-12-12 | MCP reliability, DMV column metadata compatibility, accurate tool errors and complete runtime dependencies |
@@ -267,7 +293,7 @@ See [CHANGELOG.md](CHANGELOG.md) for full history.
 
 | Item | Detail |
 |------|--------|
-| Version | 1.8.3 |
+| Version | 1.8.4 |
 | License | MIT |
 | Python | 3.11+ |
 | Dependencies | `requirements.txt` (pythonnet, msal, requests, urllib3) and Power BI Desktop |

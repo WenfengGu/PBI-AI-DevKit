@@ -10,13 +10,16 @@ Requirements:
   - Power BI Desktop running with a PBIX file open
 """
 
+import argparse
 import os
 import sys
 import json
+import json as _json
 import traceback
 import logging
 import time
 import uuid
+from difflib import unified_diff
 from contextlib import redirect_stdout
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,14 +54,15 @@ from power_query_ssas import (
     get_power_query_m_code,
     analyze_power_query as analyze_m_code,
 )
-from power_query import update_m_code
+import power_query_tom
 from bpa import DaxAnalyzer, analyze_measures
 from dependency_tracker import DependencyTracker, build_and_analyze
 from report_parser import ReportParser, VISUAL_LABELS, SKIP_TYPES
 from dax_safe_modify import DaxModifier
+from bim_reader import BimModel, expression_text
 
 SERVER_NAME = "powerbi-model"
-SERVER_VERSION = "1.8.3"
+SERVER_VERSION = "1.8.4"
 
 # ──────────────────────────────────────────────────────────────
 #  MCP Protocol
@@ -257,6 +261,19 @@ TOOLS = [
         },
     },
     {
+        "name": "read_power_query_partition",
+        "description": "Read complete M expressions and exact partition names for one table in a running local Power BI Desktop model.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "table_name": {"type": "string", "description": "Exact table name in the local model."},
+                "partition_name": {"type": "string", "description": "Optional exact M partition name; omit to read all M partitions in the table."},
+                "port": {"type": "integer", "description": "Optional local Power BI Desktop SSAS port from discover."},
+            },
+            "required": ["table_name"],
+        },
+    },
+    {
         "name": "audit_power_query",
         "description": "Audit Power Query M code for optimization: query folding, duplicates, complexity.",
         "inputSchema": {
@@ -267,15 +284,18 @@ TOOLS = [
     },
     {
         "name": "update_power_query",
-        "description": "Replace Power Query M code for a table in the PBIX file. Automatically backs up as .pbix.bak. IMPORTANT: use get_power_query first to read current M code, then modify it and pass the FULL M code (not a diff) as new_code.",
+        "description": "Two-phase edit of one M partition in the currently open local Power BI Desktop model. First call previews the complete change; apply only after user approval by passing the preview sha256. This edits the in-memory Desktop model, does not directly rewrite the PBIX file, save the report, or refresh data.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "pbix_path": {"type": "string", "description": "Full path to the PBIX file (e.g., D:\\PBI-Models\\target\\MyReport.pbix)"},
-                "table_name": {"type": "string", "description": "Table name as it appears in Power Query (e.g., 'Table.RunQuery', 'FactTable')"},
-                "new_code": {"type": "string", "description": "COMPLETE replacement M code for the table (not a diff/partial edit). Use get_power_query to get the current code first."},
+                "table_name": {"type": "string", "description": "Exact table name in the local model."},
+                "partition_name": {"type": "string", "description": "Exact M partition name returned by read_power_query_partition."},
+                "new_code": {"type": "string", "description": "Complete replacement M expression for this partition."},
+                "apply": {"type": "boolean", "default": False, "description": "False previews only; true applies the reviewed change to the running Desktop model."},
+                "expected_sha256": {"type": "string", "description": "The sha256 returned by the matching preview; required when apply is true."},
+                "port": {"type": "integer", "description": "Optional local Power BI Desktop SSAS port from discover."},
             },
-            "required": ["pbix_path", "table_name", "new_code"],
+            "required": ["table_name", "partition_name", "new_code"],
         },
     },
     {
@@ -467,6 +487,102 @@ _REMOTE_BIM_TOOLS = {
     "validate_dax", "export_model_snapshot", "get_model_graph", "bpa_analyze",
     "dependency_analyze",
 }
+
+_BIM_PATH = {"type": "string", "description": "Absolute path to a local .bim file."}
+_BIM_TABLE = {"type": "string", "description": "Exact BIM table name."}
+_BIM_MEASURE = {"type": "string", "description": "Exact name of an existing measure in that table."}
+_BIM_PARTITION = {"type": "string", "description": "Exact partition name in the selected table."}
+_BIM_EXPRESSION = {"type": "string", "description": "Complete replacement M or DAX expression."}
+_BIM_WRITE_FIELDS = {
+    "apply": {"type": "boolean", "default": False, "description": "Write only after preview and user approval."},
+    "expected_sha256": {"type": "string", "description": "Preview's sha256, required when apply is true."},
+}
+BIM_TOOLS = [
+    {
+        "name": "bim_read_model",
+        "description": "Read a local BIM summary, table columns and measure names, or a single measure's DAX.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bim_path": _BIM_PATH, "table_name": _BIM_TABLE, "measure_name": _BIM_MEASURE,
+                "partition_name": _BIM_PARTITION, "expression_name": {"type": "string", "description": "Exact shared M expression name."},
+            },
+            "required": ["bim_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bim_validate_structure",
+        "description": "Check local BIM JSON structure, named objects, and relationship column references; not engine validation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"bim_path": _BIM_PATH},
+            "required": ["bim_path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bim_edit_measure",
+        "description": "Preview replacing a local BIM measure's entire DAX expression. After user approval, apply with the preview's SHA-256.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bim_path": _BIM_PATH, "table_name": _BIM_TABLE, "measure_name": _BIM_MEASURE,
+                "expression": {"type": "string", "description": "Complete proposed DAX expression."},
+                **_BIM_WRITE_FIELDS,
+            },
+            "required": ["bim_path", "table_name", "measure_name", "expression"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bim_edit_partition",
+        "description": "Preview or apply an existing M or calculated DAX partition expression. M changes are not syntax or engine validated.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bim_path": _BIM_PATH, "table_name": _BIM_TABLE, "partition_name": _BIM_PARTITION,
+                "expression": _BIM_EXPRESSION, **_BIM_WRITE_FIELDS,
+            },
+            "required": ["bim_path", "table_name", "partition_name", "expression"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bim_edit_expression",
+        "description": "Preview or apply an existing shared M expression in model.expressions. Does not parse or execute M.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bim_path": _BIM_PATH, "expression_name": {"type": "string", "description": "Exact shared M expression name."},
+                "expression": _BIM_EXPRESSION, **_BIM_WRITE_FIELDS,
+            },
+            "required": ["bim_path", "expression_name", "expression"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "bim_create_table",
+        "description": "Preview or create a basic BIM table with explicit columns and one M or calculated DAX partition. The engine is not available for validation.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bim_path": _BIM_PATH, "table_name": _BIM_TABLE, "partition_name": _BIM_PARTITION,
+                "partition_type": {"type": "string", "enum": ["m", "calculated"]},
+                "columns": {
+                    "type": "array",
+                    "items": {"type": "object", "properties": {
+                        "name": {"type": "string"}, "data_type": {"type": "string"},
+                        "source_column": {"type": "string"},
+                    }, "required": ["name", "data_type"], "additionalProperties": False},
+                },
+                "expression": _BIM_EXPRESSION, **_BIM_WRITE_FIELDS,
+            },
+            "required": ["bim_path", "table_name", "partition_name", "partition_type", "columns", "expression"],
+            "additionalProperties": False,
+        },
+    },
+]
 
 
 def _remote_only() -> bool:
@@ -771,6 +887,176 @@ def _connect_remote(remote_server: str, remote_db: str, bim_path: str = ""):
 @dataclass(frozen=True)
 class ToolFailure:
     text: str
+
+
+def _handle_bim_tool(tool_name: str, arguments: dict) -> str | ToolFailure:
+    try:
+        schema = next(tool["inputSchema"] for tool in BIM_TOOLS if tool["name"] == tool_name)
+        unexpected = arguments.keys() - schema["properties"].keys()
+        if unexpected:
+            raise ValueError(f"Unexpected arguments: {', '.join(sorted(unexpected))}.")
+        for key, value in arguments.items():
+            if key not in schema["properties"]:
+                raise ValueError(f"Unexpected argument: {key}.")
+            expected = schema["properties"][key]["type"]
+            if expected == "boolean" and not isinstance(value, bool):
+                raise ValueError(f"{key} must be a boolean.")
+            if expected == "string" and (not isinstance(value, str) or not value.strip()):
+                raise ValueError(f"{key} must be a non-empty string.")
+            if expected == "array" and not isinstance(value, list):
+                raise ValueError(f"{key} must be an array.")
+        for key in schema["required"]:
+            if key not in arguments:
+                raise ValueError(f"{key} is required.")
+
+        path = Path(arguments["bim_path"])
+        if not path.is_absolute() or path.suffix.lower() != ".bim":
+            raise ValueError("Provide an absolute path to a .bim file.")
+        path = path.resolve(strict=True)
+        if path.suffix.lower() != ".bim" or not path.is_file():
+            raise ValueError("The resolved path must be a .bim file.")
+
+        bim = BimModel(str(path))
+        bim.validate_structure()
+        result: dict[str, object] = {"bim_path": str(path), "sha256": bim.sha256}
+        if tool_name == "bim_validate_structure":
+            return json.dumps({**result, "valid": True}, ensure_ascii=False)
+
+        table_name = arguments.get("table_name")
+        measure_name = arguments.get("measure_name")
+        partition_name = arguments.get("partition_name")
+        expression_name = arguments.get("expression_name")
+        if tool_name == "bim_read_model" and expression_name is not None:
+            if table_name is not None or measure_name is not None or partition_name is not None:
+                raise ValueError("expression_name cannot be combined with table, measure, or partition selection.")
+            shared = next((item for item in bim.get_expressions() if item.get("name") == expression_name), None)
+            if shared is None:
+                raise ValueError(f"Shared expression not found: {expression_name!r}.")
+            return json.dumps({**result, "expression": shared}, ensure_ascii=False)
+        if tool_name in ("bim_edit_partition", "bim_edit_expression", "bim_create_table"):
+            proposed = arguments.get("expression")
+            if not isinstance(proposed, str) or not proposed.strip():
+                raise ValueError("expression must be a non-empty string.")
+            proposed = proposed.replace("\r\n", "\n").replace("\r", "\n")
+            partition_type = arguments.get("partition_type")
+            if tool_name == "bim_edit_partition":
+                partition = bim.get_partition(table_name, partition_name)
+                if partition is None:
+                    raise ValueError(f"Partition not found: {partition_name!r} in {table_name!r}.")
+                source = partition.get("source", {})
+                partition_type = source.get("type") if isinstance(source, dict) else None
+                if partition_type not in ("m", "calculated"):
+                    raise ValueError("Only M and calculated DAX partitions can be edited; other partition types are unsupported.")
+                original = source.get("expression")
+                before = expression_text(original)
+                if partition_type == "calculated":
+                    valid, message = DaxModifier(proposed).check_structure()
+                    if not valid:
+                        raise ValueError(f"DAX structure check failed: {message}")
+                target = {"table_name": table_name, "partition_name": partition_name, "type": partition_type}
+            elif tool_name == "bim_edit_expression":
+                shared = next((item for item in bim.get_expressions() if item.get("name") == expression_name), None)
+                if shared is None:
+                    raise ValueError(f"Shared expression not found: {expression_name!r}.")
+                if shared.get("kind") != "m":
+                    raise ValueError("Only shared M expressions can be edited.")
+                original = shared.get("expression")
+                before = expression_text(original)
+                target = {"expression_name": expression_name, "kind": "m"}
+            else:
+                if partition_type not in ("m", "calculated"):
+                    raise ValueError("New tables support only M or calculated DAX partitions.")
+                if partition_type == "calculated":
+                    valid, message = DaxModifier(proposed).check_structure()
+                    if not valid:
+                        raise ValueError(f"DAX structure check failed: {message}")
+                candidate = bim.build_table(
+                    table_name, arguments.get("columns"), partition_name, partition_type, proposed,
+                )
+                before = ""
+                target = {"table_name": table_name, "partition_name": partition_name, "type": partition_type,
+                          "columns": candidate["columns"]}
+
+            if tool_name != "bim_create_table" and proposed == before:
+                raise ValueError("The proposed expression is unchanged.")
+            result.update({
+                **target, "before": before, "after": proposed, "applied": False,
+            })
+            if arguments.get("apply", False):
+                if arguments.get("expected_sha256") != bim.sha256:
+                    raise ValueError("The preview SHA-256 is missing or stale. Preview the change again before applying.")
+                if tool_name == "bim_edit_partition":
+                    bim.set_partition_expression(table_name, partition_name, proposed)
+                elif tool_name == "bim_edit_expression":
+                    bim.set_shared_expression(expression_name, proposed)
+                else:
+                    bim.model["tables"].append(candidate)
+                bim.validate_structure()
+                backup_path = bim.save()
+                result.update({"applied": True, "sha256": bim.sha256, "backup_path": str(backup_path)})
+            return json.dumps(result, ensure_ascii=False)
+
+        if table_name is None:
+            if measure_name is not None or partition_name is not None:
+                raise ValueError("table_name is required when selecting a measure or partition.")
+            tables = bim.get_tables()
+            return json.dumps({
+                **result, "summary": {
+                    **bim.get_summary(), "columns": sum(len(table.get("columns", [])) for table in tables),
+                }, "tables": [table["name"] for table in tables],
+            }, ensure_ascii=False)
+        table = next((table for table in bim.get_tables() if table["name"] == table_name), None)
+        if table is None:
+            raise ValueError(f"Table not found: {table_name!r}. Use the exact name from bim_read_model.")
+        if measure_name is not None and partition_name is not None:
+            raise ValueError("Select either a measure or a partition, not both.")
+        measures = table.get("measures", [])
+        if measure_name is None:
+            partitions = []
+            for partition in table.get("partitions", []):
+                source = partition.get("source", {})
+                entry = {"name": partition["name"], "type": source.get("type")}
+                if isinstance(source, dict) and "expression" in source:
+                    entry["expression"] = expression_text(source["expression"])
+                partitions.append(entry)
+            if partition_name is not None:
+                selected = next((part for part in partitions if part["name"] == partition_name), None)
+                if selected is None:
+                    raise ValueError(f"Partition not found: {partition_name!r} in {table_name!r}.")
+                return json.dumps({**result, "table_name": table_name, "partition": selected}, ensure_ascii=False)
+            return json.dumps({
+                **result, "table_name": table_name, "columns": bim.get_columns(table_name),
+                "measures": [measure["name"] for measure in measures], "partitions": partitions,
+            }, ensure_ascii=False)
+        measure = next((measure for measure in measures if measure["name"] == measure_name), None)
+        if measure is None:
+            raise ValueError(f"Measure not found: {measure_name!r} in {table_name!r}.")
+        original = measure["expression"]
+        before = expression_text(original)
+        if tool_name == "bim_read_model":
+            return json.dumps({
+                **result, "table_name": table_name, "measure": {**measure, "expression": before},
+            }, ensure_ascii=False)
+
+        proposed = arguments["expression"].replace("\r\n", "\n").replace("\r", "\n")
+        if proposed == before:
+            raise ValueError("The proposed expression is unchanged.")
+        valid, message = DaxModifier(proposed).check_structure()
+        if not valid:
+            raise ValueError(f"DAX structure check failed: {message}")
+        result.update({
+            "table_name": table_name, "measure_name": measure_name,
+            "before": before, "after": proposed, "applied": False,
+        })
+        if arguments.get("apply", False):
+            if arguments.get("expected_sha256") != bim.sha256:
+                raise ValueError("The preview SHA-256 is missing or stale. Preview the change again before applying.")
+            measure["expression"] = proposed.split("\n") if isinstance(original, list) else proposed
+            backup_path = bim.save()
+            result.update({"applied": True, "sha256": bim.sha256, "backup_path": str(backup_path)})
+        return json.dumps(result, ensure_ascii=False)
+    except (ValueError, OSError, RuntimeError) as error:
+        return ToolFailure(str(error))
 
 
 def _no_bim_error(tool_name: str, database: str) -> ToolFailure:
@@ -1184,6 +1470,33 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
                     lines.append(f"... ({len(m_code) - 800} more chars)")
             return "\n".join(lines)
 
+        elif tool_name == "read_power_query_partition":
+            table_name = arguments.get("table_name", "")
+            partition_name = arguments.get("partition_name")
+            if not table_name:
+                return ToolFailure("Error: table_name is required")
+
+            conn, port, db, _, is_remote = _get_connection(arguments.get("port"), mode="local")
+            conn.Close()
+            if is_remote:
+                return ToolFailure("Power Query partition editing is available only for a local Power BI Desktop model.")
+            try:
+                partitions = power_query_tom.read_m_partitions(port, db, table_name)
+            except Exception as e:
+                return ToolFailure(f"Error reading local Power Query partitions: {e}")
+
+            if partition_name:
+                partitions = [p for p in partitions if p["partition_name"] == partition_name]
+                if not partitions:
+                    return ToolFailure(
+                        f"M partition '{partition_name}' was not found in table '{table_name}'."
+                    )
+
+            return _json.dumps(
+                {"table_name": table_name, "partitions": partitions},
+                ensure_ascii=False,
+            )
+
         elif tool_name == "audit_power_query":
             conn, port, db, title, is_remote = _get_connection(arguments.get("port"))
             conn.Close()
@@ -1237,40 +1550,78 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
             return "\n".join(lines)
 
         elif tool_name == "update_power_query":
-            pbix_path = arguments.get("pbix_path", "")
             table_name = arguments.get("table_name", "")
+            partition_name = arguments.get("partition_name", "")
             new_code = arguments.get("new_code", "")
-
-            if not pbix_path or not os.path.exists(pbix_path):
-                return ToolFailure(f"Error: PBIX file not found: {pbix_path}")
-            if not table_name:
-                return ToolFailure("Error: table_name is required")
-            if not new_code or len(new_code.strip()) < 10:
-                return ToolFailure("Error: new_code is required and must be a complete M expression")
+            apply = arguments.get("apply", False)
+            if not table_name or not partition_name:
+                return ToolFailure("Error: table_name and partition_name are required")
+            if not isinstance(new_code, str) or not new_code.strip():
+                return ToolFailure("Error: new_code must be a complete, non-empty M expression")
+            if not isinstance(apply, bool):
+                return ToolFailure("Error: apply must be a boolean")
 
             try:
-                # Read current modules to find the module name for this table
-                from power_query import extract_all_m_modules
-                modules = extract_all_m_modules(pbix_path)
-                module_name = None
-                for mname, mcode in modules.items():
-                    if table_name in mcode:
-                        module_name = mname
-                        break
-
-                if not module_name:
-                    return ToolFailure(f"Error: Table '{table_name}' not found in any M module in {pbix_path}. Available tables found: {list(modules.keys())}")
-
-                result_path = update_m_code(pbix_path, new_code, module_name=module_name)
-                return (
-                    f"**Success!** Updated Power Query M code for table '{table_name}' in module '{module_name}'.\n"
-                    f"File: {result_path}\n"
-                    f"Backup: {result_path}.bak\n"
-                    f"New code length: {len(new_code)} chars\n\n"
-                    f"Remember to refresh the model in Power BI Desktop to apply changes."
+                conn, port, db, _, is_remote = _get_connection(
+                    arguments.get("port"), mode="write"
                 )
+                conn.Close()
+                if is_remote:
+                    return ToolFailure("Power Query partition editing is available only for a local Power BI Desktop model.")
+
+                partitions = power_query_tom.read_m_partitions(port, db, table_name)
+                target = next(
+                    (p for p in partitions if p["partition_name"] == partition_name),
+                    None,
+                )
+                if target is None:
+                    return ToolFailure(
+                        f"M partition '{partition_name}' was not found in table '{table_name}'."
+                    )
+                current_code = target["expression"]
+                if current_code == new_code:
+                    return ToolFailure("The new M expression is identical to the current expression.")
+
+                fingerprint = power_query_tom.edit_fingerprint(
+                    table_name, partition_name, current_code, new_code
+                )
+                if not apply:
+                    diff = "".join(unified_diff(
+                        current_code.splitlines(keepends=True),
+                        new_code.splitlines(keepends=True),
+                        fromfile=f"{table_name}/{partition_name} (current)",
+                        tofile=f"{table_name}/{partition_name} (proposed)",
+                    ))
+                    return _json.dumps({
+                        "applied": False,
+                        "table_name": table_name,
+                        "partition_name": partition_name,
+                        "before": current_code,
+                        "after": new_code,
+                        "diff": diff,
+                        "sha256": fingerprint,
+                        "message": "Preview only. Review the diff, then apply with this sha256. No refresh or PBIX disk save was performed.",
+                    }, ensure_ascii=False)
+
+                expected_sha256 = arguments.get("expected_sha256", "")
+                if not expected_sha256:
+                    return ToolFailure("Error: expected_sha256 from the preview is required when apply is true.")
+                if expected_sha256 != fingerprint:
+                    return ToolFailure("The preview is stale or does not match this M edit. Read and preview the current expression again.")
+
+                saved_code = power_query_tom.update_m_partition(
+                    port, db, table_name, partition_name, current_code, new_code
+                )
+                return _json.dumps({
+                    "applied": True,
+                    "verified": saved_code == new_code,
+                    "table_name": table_name,
+                    "partition_name": partition_name,
+                    "sha256": fingerprint,
+                    "message": "Updated the running Power BI Desktop model. Save the PBIX in Desktop to persist this change; no data refresh was performed.",
+                }, ensure_ascii=False)
             except Exception as e:
-                return ToolFailure(f"Error updating Power Query M code: {e}")
+                return ToolFailure(f"Error updating the local Power Query partition: {e}")
 
         elif tool_name == "get_relationships":
             conn, port, db, title, is_remote = _get_connection(arguments.get("port"))
@@ -2034,8 +2385,10 @@ def handle_tool_call(tool_name: str, arguments: dict) -> str | ToolFailure:
 #  Main Loop
 # ──────────────────────────────────────────────────────────────
 
-def main():
-    log.info(f"Power BI Model MCP Server v{SERVER_VERSION} starting...")
+def main(*, bim_local: bool = False) -> None:
+    server_name = "pbi-bim-local" if bim_local else SERVER_NAME
+    tool_catalog = BIM_TOOLS if bim_local else TOOLS
+    log.info("%s MCP Server v%s starting...", server_name, SERVER_VERSION)
     consecutive_errors = 0
     MAX_CONSECUTIVE_ERRORS = 20
     while True:
@@ -2061,12 +2414,12 @@ def main():
                 send_response(req_id, {
                     "protocolVersion": "2024-11-05",
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+                    "serverInfo": {"name": server_name, "version": SERVER_VERSION},
                 })
             elif method == "notifications/initialized":
                 pass
             elif method == "tools/list":
-                send_response(req_id, {"tools": _available_tools()})
+                send_response(req_id, {"tools": BIM_TOOLS if bim_local else _available_tools()})
             elif method == "tools/call":
                 params = request.get("params", {})
                 if not isinstance(params, dict):
@@ -2075,7 +2428,7 @@ def main():
                     continue
                 tool_name = params.get("name", "")
                 arguments = params.get("arguments", {})
-                if not isinstance(tool_name, str) or not any(tool["name"] == tool_name for tool in TOOLS):
+                if not isinstance(tool_name, str) or not any(tool["name"] == tool_name for tool in tool_catalog):
                     log.warning("Unknown tools/call name (id=%s)", req_id)
                     send_error(req_id, -32602, "Unknown tool")
                     continue
@@ -2087,7 +2440,8 @@ def main():
                 log.info("Tool started: %s (id=%s)", tool_name, req_id)
                 try:
                     with redirect_stdout(sys.stderr):
-                        result = handle_tool_call(tool_name, arguments)
+                        handler = _handle_bim_tool if bim_local else handle_tool_call
+                        result = handler(tool_name, arguments)
                 finally:
                     log.info("Tool finished: %s (id=%s, %.2fs)",
                              tool_name, req_id, time.monotonic() - started)
@@ -2107,4 +2461,6 @@ def main():
             send_error(req_id, -32603, f"Internal error: {e}")
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bim-local", action="store_true", help="Expose only the offline BIM file tools.")
+    main(bim_local=parser.parse_args().bim_local)

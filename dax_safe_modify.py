@@ -11,6 +11,13 @@ Usage:
     dm.apply()  # only after confirmation
 """
 
+import re
+
+_DAX_NON_SYNTAX = re.compile(
+    r'''(?P<comment>//[^\r\n]*|--[^\r\n]*|/\*[\s\S]*?\*/)|"(?:[^"]|"")*"|'(?:[^']|'')*'|\[(?:[^\]\r\n]|\]\])*\]|(?P<unclosed>/\*|["'])'''
+)
+
+
 class DaxModifier:
     """Safe DAX modification with built-in defensive checks."""
 
@@ -85,6 +92,22 @@ class DaxModifier:
         if stack:
             return False, "Unclosed '%s' at position %d" % (stack[-1][0], stack[-1][1])
         return True, "All brackets matched"
+
+    def check_structure(self) -> tuple[bool, str]:
+        """Check bracket pairing outside DAX comments, literals, and quoted names."""
+        parts = []
+        start = 0
+        for token in _DAX_NON_SYNTAX.finditer(self.original):
+            if token.lastgroup == "unclosed":
+                return False, f"Unclosed DAX comment or quote at position {token.start()}."
+            marker = " " if token.lastgroup == "comment" else "x"
+            parts.extend((self.original[start:token.start()], marker.ljust(len(token[0]))))
+            start = token.end()
+        parts.append(self.original[start:])
+        stripped = "".join(parts)
+        if not stripped.strip():
+            return False, "The DAX expression contains only whitespace or comments."
+        return self._check_brackets(stripped)
 
     def proposed_replace(self, old: str, new: str):
         """Queue a replacement and run defensive checks."""

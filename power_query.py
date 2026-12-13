@@ -24,8 +24,6 @@ TODO: Test with real locally-created PBIX files to verify multi-section handling
 import zipfile
 import io
 import os
-import shutil
-import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -73,52 +71,13 @@ def extract_all_m_modules(pbix_path: str) -> dict[str, str]:
 def update_m_code(pbix_path: str, new_code: str,
                   module_name: str = "Formulas/Section1.m") -> str:
     """
-    Replace Power Query M code in a PBIX file.
-
-    Returns the path to the modified PBIX.
-    The original file is backed up as .pbix.bak.
+    Direct DataMashup editing is disabled because it cannot safely target
+    one query inside a shared M module. Use the live TOM MCP workflow.
     """
-    pbix_path = Path(pbix_path)
-    if not pbix_path.exists():
-        raise FileNotFoundError(f"PBIX not found: {pbix_path}")
-
-    # Backup original
-    backup_path = pbix_path.with_suffix(".pbix.bak")
-    shutil.copy2(pbix_path, backup_path)
-
-    # Read the PBIX
-    with zipfile.ZipFile(pbix_path, 'r') as zf:
-        all_files = {}
-        for name in zf.namelist():
-            if name != "DataMashup":
-                all_files[name] = zf.read(name)
-            else:
-                all_files[name] = zf.read(name)
-
-    # Read and modify the DataMashup
-    if "DataMashup" not in all_files:
-        raise ValueError("PBIX does not contain DataMashup. "
-                         "This file may be from Power BI Service (cloud).")
-
-    mashup_bytes = all_files["DataMashup"]
-    mashup_io = io.BytesIO()
-
-    with zipfile.ZipFile(io.BytesIO(mashup_bytes), 'r') as mz_read:
-        with zipfile.ZipFile(mashup_io, 'w', zipfile.ZIP_DEFLATED) as mz_write:
-            for name in mz_read.namelist():
-                if name == module_name:
-                    mz_write.writestr(name, new_code)
-                else:
-                    mz_write.writestr(name, mz_read.read(name))
-
-    all_files["DataMashup"] = mashup_io.getvalue()
-
-    # Write back the PBIX
-    with zipfile.ZipFile(pbix_path, 'w', zipfile.ZIP_DEFLATED) as zf:
-        for name, data in all_files.items():
-            zf.writestr(name, data)
-
-    return str(pbix_path)
+    raise NotImplementedError(
+        "Direct PBIX DataMashup edits are disabled. Use update_power_query against "
+        "a running local Power BI Desktop model; review the preview and save the PBIX in Desktop."
+    )
 
 
 def has_power_query(pbix_path: str) -> bool:
